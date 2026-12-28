@@ -12,16 +12,51 @@ namespace qm::pricing {
 
 using cd = std::complex<double>;
 
+namespace {
+// Plain complex multiply/divide. std::complex operator* and operator/ follow
+// C99 Annex G (NaN/inf recovery via __muldc3/__divdc3), several times slower;
+// all quantities here are finite and well scaled.
+inline cd cmul(cd a, cd b) noexcept {
+  return {a.real() * b.real() - a.imag() * b.imag(), a.real() * b.imag() + a.imag() * b.real()};
+}
+inline cd cdiv(cd a, cd b) noexcept {
+  const double inv = 1.0 / (b.real() * b.real() + b.imag() * b.imag());
+  return {(a.real() * b.real() + a.imag() * b.imag()) * inv, (a.imag() * b.real() - a.real() * b.imag()) * inv};
+}
+// Principal-branch elementary functions without the special-value handling of
+// libm's cexp/clog/csqrt (inputs here are always finite and non-zero).
+inline cd cexp_fast(cd z) noexcept {
+  const double m = std::exp(z.real());
+  return {m * std::cos(z.imag()), m * std::sin(z.imag())};
+}
+inline cd clog_fast(cd z) noexcept {
+  return {0.5 * std::log(z.real() * z.real() + z.imag() * z.imag()), std::atan2(z.imag(), z.real())};
+}
+inline cd csqrt_fast(cd z) noexcept {
+  const double x = z.real(), y = z.imag();
+  const double r = std::sqrt(x * x + y * y);
+  if (r == 0.0) return {0.0, 0.0};
+  if (x >= 0.0) {
+    const double t = std::sqrt(0.5 * (r + x));
+    return {t, 0.5 * y / t};
+  }
+  const double t = std::sqrt(0.5 * (r - x));
+  return {0.5 * std::fabs(y) / t, std::copysign(t, y)};
+}
+}  // namespace
+
 cd heston_cf(cd u, double T, double r, double q, const HestonParams& p) {
-  const cd i(0.0, 1.0);
   const double s2 = p.sigma * p.sigma;
-  const cd xi = p.kappa - p.rho * p.sigma * i * u;
-  const cd d = std::sqrt(xi * xi + s2 * (i * u + u * u));
-  const cd g = (xi - d) / (xi + d);
-  const cd e = std::exp(-d * T);
-  const cd A = (p.kappa * p.theta / s2) * ((xi - d) * T - 2.0 * std::log((1.0 - g * e) / (1.0 - g)));
-  const cd B = (p.v0 / s2) * (xi - d) * (1.0 - e) / (1.0 - g * e);
-  return std::exp(i * u * ((r - q) * T) + A + B);
+  const cd iu(-u.imag(), u.real());
+  const cd xi(p.kappa - p.rho * p.sigma * iu.real(), -p.rho * p.sigma * iu.imag());
+  const cd d = csqrt_fast(cmul(xi, xi) + s2 * (iu + cmul(u, u)));
+  const cd xm = xi - d;
+  const cd g = cdiv(xm, xi + d);
+  const cd e = cexp_fast(-T * d);
+  const cd one_ge = 1.0 - cmul(g, e);
+  const cd A = (p.kappa * p.theta / s2) * (T * xm - 2.0 * clog_fast(cdiv(one_ge, 1.0 - g)));
+  const cd B = (p.v0 / s2) * cdiv(cmul(xm, 1.0 - e), one_ge);
+  return cexp_fast(((r - q) * T) * iu + A + B);
 }
 
 Cumulants heston_cumulants(double T, double r, double q, const HestonParams& p) {
@@ -38,7 +73,7 @@ Cumulants heston_cumulants(double T, double r, double q, const HestonParams& p) 
 namespace {
 
 // COS expansion of the put payoff for each strike on the common z-range [a,b],
-// z = ln(S_T / S_0). Returns undiscounted put values divided by nothing (raw).
+// z = ln(S_T / S_0). Returns discounted put prices.
 std::vector<double> cos_puts(double S, const std::vector<double>& K, double T, double r, double q,
                              const HestonParams& p, const CosOptions& opt) {
   const Cumulants c = heston_cumulants(T, r, q, p);
@@ -52,7 +87,7 @@ std::vector<double> cos_puts(double S, const std::vector<double>& K, double T, d
   std::vector<cd> phi(N);
   for (int k = 0; k < N; ++k) {
     u[k] = k * std::numbers::pi / ba;
-    phi[k] = heston_cf(cd(u[k], 0.0), T, r, q, p) * std::exp(cd(0.0, -u[k] * a));
+    phi[k] = cmul(heston_cf(cd(u[k], 0.0), T, r, q, p), cd(std::cos(u[k] * a), -std::sin(u[k] * a)));
   }
 
   std::vector<double> out(K.size());
@@ -64,16 +99,27 @@ std::vector<double> cos_puts(double S, const std::vector<double>& K, double T, d
       out[j] = 0.0;
       continue;
     }
-    const double ecup = std::exp(cup), ea = std::exp(a);
-    double sum = 0.0;
+    const double ecup = std::exp(cup), ea = std::exp(a), ex = std::exp(x);
+    // cos/sin(k * th) by rotation recurrence, re-anchored every 64 terms.
+    const double th = std::numbers::pi * (cup - a) / ba;
+    const double c1 = std::cos(th), s1 = std::sin(th);
+    double cs = 1.0, sn = 0.0, sum = 0.0;
     for (int k = 0; k < N; ++k) {
+      if (k > 0) {
+        if ((k & 63) == 0) {
+          cs = std::cos(k * th), sn = std::sin(k * th);
+        } else {
+          const double cn = cs * c1 - sn * s1;
+          sn = sn * c1 + cs * s1;
+          cs = cn;
+        }
+      }
       const double uk = u[k];
-      const double cs = std::cos(uk * (cup - a)), sn = std::sin(uk * (cup - a));
       // chi_k(a, cup) = int_a^cup e^z cos(u (z - a)) dz
       const double chi = (cs * ecup - ea + uk * sn * ecup) / (1.0 + uk * uk);
       // psi_k(a, cup) = int_a^cup cos(u (z - a)) dz
       const double psi = k == 0 ? (cup - a) : sn / uk;
-      const double Vk = psi - std::exp(x) * chi;
+      const double Vk = psi - ex * chi;
       const double term = phi[k].real() * Vk;
       sum += (k == 0 ? 0.5 : 1.0) * term;
     }

@@ -122,11 +122,12 @@ double implied_vol(OptionType type, double price, double S, double K, double T, 
       continue;
     }
     const double f = std::log(v) - log_target;
+    if (f == 0.0) return s;
     if (f > 0) hi = s;
     else lo = s;
     const double fp = vega(s) / v;
     double sn = (fp > 0 && std::isfinite(fp)) ? s - f / fp : 0.5 * (lo + hi);
-    if (!(sn > lo && sn < hi)) sn = 0.5 * (lo + hi);
+    if (!(sn >= lo && sn <= hi)) sn = 0.5 * (lo + hi);  // safeguard: stay inside the bracket
     if (std::fabs(sn - s) < opt.tol) return sn;
     s = sn;
   }
@@ -153,11 +154,12 @@ double bachelier_implied_vol(OptionType type, double price, double F, double K, 
   double s = std::clamp(b * math::kSqrt2Pi / sqT, lo + 1e-16, hi);
   for (int it = 0; it < 100; ++it) {
     const double fs = f(s);
+    if (fs == 0.0) return s;
     if (fs > 0) hi = s;
     else lo = s;
     const double v = bachelier_vega(F, K, T, s, 1.0);
     double sn = v > 0 ? s - fs / v : 0.5 * (lo + hi);
-    if (!(sn > lo && sn < hi)) sn = 0.5 * (lo + hi);
+    if (!(sn >= lo && sn <= hi)) sn = 0.5 * (lo + hi);
     if (std::fabs(sn - s) < 1e-14 * std::max(1.0, s)) return sn;
     s = sn;
   }
