@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    name: ${{ matrix.compiler }} / ${{ matrix.config }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { compiler: gcc,   cxx: g++,     config: Release,        sanitize: OFF }
+          - { compiler: clang, cxx: clang++, config: Release,        sanitize: OFF }
+          - { compiler: gcc,   cxx: g++,     config: RelWithDebInfo, sanitize: ON  }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+          -DQM_SANITIZE=${{ matrix.sanitize }}
+          -DCMAKE_CXX_FLAGS="-Werror"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Smoke-run research apps
+        if: matrix.sanitize == 'OFF'
+        run: |
+          ./build/qm_market_making 0.25
+          ./build/qm_microstructure 0.5
+          for app in build/qm_pricing build/qm_statarb build/qm_risk; do
+            if [ -x "$app" ]; then "$app" > /dev/null; fi
+          done

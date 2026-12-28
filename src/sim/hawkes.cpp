@@ -12,7 +12,7 @@ using math::Matrix;
 // ----------------------------------------------------------------- params
 HawkesParams HawkesParams::univariate(double mu, double alpha, double beta) {
   HawkesParams p;
-  p.mu = {mu};
+  p.mu.assign(1, mu);
   p.alpha = Matrix(1, 1, alpha);
   p.beta = Matrix(1, 1, beta);
   return p;
