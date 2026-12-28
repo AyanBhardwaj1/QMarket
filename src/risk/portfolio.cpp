@@ -109,8 +109,8 @@ HRPResult hierarchical_risk_parity(const Matrix& cov) {
   HRPResult res;
   if (N == 0) return res;
   if (N == 1) {
-    res.weights = {1.0};
-    res.order = {0};
+    res.weights.assign(1, 1.0);
+    res.order.assign(1, 0);
     return res;
   }
   const Matrix corr = cov_to_corr(cov);

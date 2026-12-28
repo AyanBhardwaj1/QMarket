@@ -40,7 +40,16 @@ Closed-form market making assumes uninformed fills and loses to informed flow. L
 a short-horizon alpha (micro-price, signed flow and depth imbalance, fit in-sample) turns adverse
 selection into favourable selection. See [docs/MICROSTRUCTURE.md](docs/MICROSTRUCTURE.md).
 
-**Validated against the literature.** A few examples:
+**Statistical arbitrage & risk that survive honest evaluation** (`qm_statarb`, `qm_risk`):
+
+| Study | Result |
+|---|---|
+| Kalman pairs trading, walk-forward latent-spread model, 2 bps costs | Sharpe 1.48, PSR 1.00, DSR 0.999. The textbook MLE-tuned filter gets −0.41, because it absorbs the spread into the hedge ratio |
+| Avellaneda–Lee PCA stat-arb, 60 names, 5 bps costs | Sharpe 1.38–1.67, DSR ≥ 0.96 after deflating for 6 configurations |
+| Min-variance with N = 100, T = 120: true portfolio vol | sample 28.2% → Ledoit–Wolf 15.5% → Marchenko–Pastur 14.3% (oracle 11.6%) |
+| Rolling 99% VaR on GJR-GARCH data with fat tails | Gaussian and 250d historical rejected by Kupiec (p < 0.01); GARCH-filtered HS passes (p = 0.69) |
+
+**Validated against the literature and reference libraries.** A few examples:
 
 | Check | QMarket | Reference |
 |---|---|---|
@@ -51,6 +60,8 @@ selection into favourable selection. See [docs/MICROSTRUCTURE.md](docs/MICROSTRU
 | Rough Bergomi ATM skew slope, H = 0.07 | −0.46 | H − ½ = −0.43 |
 | Almgren–Chriss E[cost], closed form vs MC | 2,691,771 vs 2,688,634 | — |
 | Matching engine vs brute-force reference | identical on 20k random ops | — |
+| ADF / Engle–Granger / Johansen statistics | match to 1e-4 / 1e-4 / 1e-3 | statsmodels |
+| Ledoit–Wolf shrinkage, GARCH(1,1) MLE | 1e-8 relative / ±1e-3 on (α, β) | scikit-learn / arch |
 
 ---
 
@@ -82,6 +93,7 @@ subset of the tests.
 | `qm_pricing` | BS vs MC vs RQMC, Heston COS vs Fourier vs QE, variance-reduction league table, American options, Heston/SABR/SVI calibration, rough Bergomi smile, arbitrage checks |
 | `qm_statarb` | Cointegration testing, Kalman pairs trading, Avellaneda–Lee PCA stat-arb, PSR/DSR |
 | `qm_risk` | Covariance shrinkage and denoising, HRP vs ERC vs min-variance, GARCH VaR/ES with Kupiec/Christoffersen backtests |
+| `qm_live_pipeline [events]` | Three-thread feed → strategy → gateway pipeline over lock-free SPSC rings, with tick-to-trade latency distribution |
 | `bench_lob`, `bench_pricing`, `bench_risk` | Latency distributions and throughput |
 
 ## Performance
@@ -96,6 +108,8 @@ Measured on a shared 4-vCPU cloud VM with GCC 13 `-O3`, single thread unless not
 | Black–Scholes price / implied vol | 41 ns / 0.4 µs |
 | Heston COS, 256 terms (50-strike vector) | 34 µs (1.7 µs per strike) |
 | GBM Monte Carlo / Heston QE | 43M paths/s / 26M steps/s |
+| Feed → strategy → gateway, internal tick-to-trade (p50) | 783 ns (strategy decision 47 ns) |
+| GARCH(1,1) MLE fit / filter | ~60 ms / 109M obs/s |
 
 ## Layout
 
