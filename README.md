@@ -1,78 +1,963 @@
 # QMarket
 
-**A research-grade quantitative finance platform in modern C++20, with no dependencies.**
+**A C++20 research platform for market microstructure, high-frequency market making, derivatives
+pricing, statistical arbitrage and portfolio risk.**
 
-QMarket covers the main areas of a quant research desk, each built from the primary literature
-and validated against published benchmarks:
+QMarket has five layers:
 
-| Layer | What's inside |
-|---|---|
-| **Market microstructure** | L3 matching engine (10M+ ops/s), multivariate Hawkes order-flow simulator with EM estimation, agent-based exchange with informed traders, Stoikov micro-price, multi-level OFI, VPIN, noise-robust realised volatility |
-| **Market making & execution** | Avellaneda–Stoikov, Guéant–Lehalle–Fernandez-Tapia with online calibration, alpha-aware quoting, Almgren–Chriss optimal liquidation, latency-aware event-driven backtester with markout analytics |
-| **Derivatives & volatility** | Black–Scholes Greeks and a robust implied-vol solver, Heston (COS + Fourier reference + QE Monte Carlo + calibration), RQMC with Sobol′ and Brownian bridge, Longstaff–Schwartz, SABR, **rough Bergomi (hybrid scheme)**, SVI/SSVI with arbitrage diagnostics, Dupire local vol |
-| **Statistical arbitrage & risk** | Cointegration tests (ADF, Engle–Granger, Johansen), Kalman-filter pairs trading, Avellaneda–Lee PCA stat-arb, GARCH/GJR, Ledoit–Wolf shrinkage, random-matrix denoising, HRP / ERC portfolios, VaR/ES with backtests, Probabilistic and Deflated Sharpe ratios |
-| **Numerical core** | Dense linear algebra (Cholesky, LU, Householder QR, Jacobi eigen), Levenberg–Marquardt, Nelder–Mead, Brent, xoshiro256** RNG with jump-ahead, special functions |
+* **Exchange.** An exact L3 matching engine sits inside an agent-based exchange simulator. Order
+  flow is driven by a multivariate Hawkes process, and informed traders arbitrage a latent
+  efficient price.
+* **Backtester.** It is event-driven and latency-aware. Strategies trade in the same order book
+  as the simulated flow, so queue position, partial fills, market impact and adverse selection
+  are produced by the matching engine rather than assumed.
+* **Pricing.** Derivatives pricing and volatility-surface models.
+* **Econometrics.** Time-series econometrics and statistical arbitrage.
+* **Risk.** Portfolio risk.
 
-All of it is fully tested. GCC, Clang and ASan/UBSan builds compile with zero warnings under
-`-Wall -Wextra -Wpedantic -Wshadow`.
+The rules:
+
+* **Built from the source paper.** Each model comes from the paper that introduced it.
+* **Validated.** Each model is checked against the paper's published numbers, an independent
+  numerical method, or a reference library on identical data: statsmodels, arch, scikit-learn or
+  SciPy.
+* **Pinned in tests.** The reference values are fixed in the test suite.
+
+The library has no third-party dependencies. It is about 14,500 lines of C++20, with 101 test
+cases running about 1.08 million checks. GCC, Clang and AddressSanitizer/UBSan builds all compile
+with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow`.
+
+The central study is market making under adverse selection.
+
+* **Closed-form models lose.** Avellaneda–Stoikov and Guéant–Lehalle–Fernandez-Tapia assume
+  fills come from uninformed traders. Quoting around the mid on that assumption loses money in a
+  market with informed flow.
+* **Forecast-aware quotes win.** Centring the same quotes on a 5-second linear forecast built
+  from book and flow signals changes the result. Over 8 independent out-of-sample sessions it
+  earns +\$8,919 ± 1,375 per hour, compared with −\$13,078 ± 510 for the same model quoted around
+  the mid.
+* **Adverse selection reverses.** The 30-second post-fill markout goes from −1.21 to +1.12 ticks
+  per lot.
 
 ---
 
-## Highlights
+## Contents
 
-**An exchange you can trade against.** The simulator generates order flow from a 4-d Hawkes
-process, power-law limit placement, per-order cancellations and informed traders who arbitrage
-a latent efficient price. Strategies rest in the *same* L3 book, so queue position, partial
-fills and adverse selection are exact rather than modelled. The simulator runs at about 4.4M
-events/s, roughly 146,000× real time.
+1. [Architecture](#1-architecture)
+2. [Research results](#2-research-results)
+   * [2.1 Market making under adverse selection](#21-market-making-under-adverse-selection)
+   * [2.2 Empirical properties of the simulated market](#22-empirical-properties-of-the-simulated-market)
+   * [2.3 Optimal execution](#23-optimal-execution)
+   * [2.4 Derivatives pricing and volatility](#24-derivatives-pricing-and-volatility)
+   * [2.5 Statistical arbitrage](#25-statistical-arbitrage)
+   * [2.6 Portfolio construction and risk](#26-portfolio-construction-and-risk)
+3. [Methods](#3-methods)
+4. [Validation](#4-validation)
+5. [Performance](#5-performance)
+6. [Reproducing the results](#6-reproducing-the-results)
+7. [Testing and continuous integration](#7-testing-and-continuous-integration)
+8. [Repository layout](#8-repository-layout)
+9. [Limitations and extensions](#9-limitations-and-extensions)
+10. [References](#10-references)
 
-**A real research result.** On 8 independent out-of-sample sessions (`qm_market_making`):
+---
 
-| Strategy | PnL/h ($) ± s.e. | Sharpe per session | PSR | 30s markout (ticks/lot) | Profitable sessions |
+## 1. Architecture
+
+```
+                         +--------------------- MarketSimulator ----------------------+
+                         |  4-d Hawkes liquidity flow {MB, MS, LB, LS}                 |
+                         |  Pareto placement depth, per-order exponential cancellation |
+                         |  latent efficient price F_t (Brownian) -> informed IOC flow |
+                         +------------------------------+------------------------------+
+                                                        | OrderRequest / cancel
+                                                        v
+   +------------------------------------------------ OrderBook (L3) -------------------------------+
+   |  dense price ladder, intrusive FIFO queues, 3-level hierarchical bitset, open-addressing map  |
+   |  price-time priority; Limit / Market / IOC / FOK / PostOnly; self-trade prevention            |
+   +--------+--------------------------------------------------------------------^----------------+
+            | trades, cancels                                                    | strategy orders
+            v                                                                    | (+ order latency)
+   +------------------------------------------------ Backtester -----------------------------------+
+   |  conflated L2 feed (+ feed latency), execution reports, strategy-side order state, risk check |
+   |  maker rebate / taker fee, PnL and inventory sampling, markouts, spread capture               |
+   +--------+-------------------------------------------------------------------------------------+
+            | DepthSnapshot, trade tape, ExecReport
+            v
+   +------------------------------------------------ Strategy -------------------------------------+
+   |  Naive | Avellaneda-Stoikov | GLFT x {mid, size-weighted mid, Stoikov micro-price, alpha}      |
+   |  online calibration of Lambda(delta) = A exp(-k delta) and sigma from the tape                 |
+   +-----------------------------------------------------------------------------------------------+
+
+   pricing/ vol/    Black-Scholes, Heston, MC/RQMC, American, SABR, rough Bergomi, SVI/SSVI, Dupire
+   stats/ statarb/  OLS/HAC, unit roots, cointegration, GARCH, Kalman, pairs, PCA stat-arb, PSR/DSR
+   risk/            shrinkage, random-matrix denoising, min-variance, ERC, HRP, VaR/ES and backtests
+   math/ core/      linear algebra, optimisers, special functions, Sobol', RNG, lock-free primitives
+```
+
+| Module | Namespace | Lines | Contents |
+|---|---|---|---|
+| `core` | `qm` | 441 | Integer price/quantity types, xoshiro256** RNG with jump-ahead, object pool, SPSC ring, latency histogram |
+| `math` | `qm::math` | 2,049 | Special functions, dense linear algebra, Brent / Newton / golden-section / Nelder–Mead / Levenberg–Marquardt, Sobol′ (1,024 dimensions) |
+| `lob` | `qm::lob` | 651 | L3 order book, hierarchical bitset, flat id map, depth snapshots |
+| `sim` | `qm::sim` | 725 | Multivariate Hawkes simulation, likelihood, EM and goodness of fit; agent-based market |
+| `signals` | `qm::signals` | 515 | Micro-price, order-flow imbalance, VPIN, realised measures, alpha features |
+| `strategy` | `qm::strategy` | 540 | Avellaneda–Stoikov, GLFT, fill-intensity estimation, market makers, Almgren–Chriss |
+| `backtest` | `qm::backtest` | 501 | Event-driven, latency-aware backtester |
+| `pricing` | `qm::pricing` | 1,462 | Black–Scholes/Bachelier, Heston, Monte Carlo and RQMC, American options, SABR, rough Bergomi |
+| `vol` | `qm::vol` | 331 | SVI, SSVI, arbitrage diagnostics, Dupire local volatility |
+| `stats` | `qm::stats` | 1,869 | Descriptive statistics, OLS/HAC, ADF, cointegration, mean reversion, GARCH, Kalman, performance statistics |
+| `statarb` | `qm::statarb` | 524 | Synthetic markets, vectorised backtester, Kalman pairs, Avellaneda–Lee |
+| `risk` | `qm::risk` | 738 | Covariance estimation, portfolio construction, VaR/ES and backtests |
+| tests / apps / bench | | 2,289 / 1,320 / 441 | 101 test cases, 6 research applications, 3 benchmark suites |
+
+---
+
+## 2. Research results
+
+All numbers in this section are produced by the applications in `apps/`, with the seeds given.
+Every stochastic component is seeded, so the tables reproduce exactly on any platform that uses
+the same compiler and flags (see [Reproducing the results](#6-reproducing-the-results)).
+
+### 2.1 Market making under adverse selection
+
+**Question.** The classical optimal market-making models have closed-form quotes:
+
+* Avellaneda & Stoikov (2008)
+* Guéant, Lehalle & Fernandez-Tapia (2013), abbreviated GLFT
+
+Both assume fills arrive as Poisson processes whose intensity depends only on quote depth, so
+they assume no information in order flow. How do these quotes perform when some traders know
+more than the market maker, and what fixes them?
+
+**Setup** (`qm_market_making 1 2024`):
+
+| Item | Value |
+|---|---|
+| Market | Agent-based simulator ([§3.4](#34-agent-based-market-simulator)); tick \$0.01, lot of 100 shares, so one tick-lot is \$1 |
+| In-sample session | Seed 2024, 2 hours. It calibrates Λ(δ), the micro-price chain and the linear alpha |
+| Out-of-sample sessions | Seed 2025 for the detailed table; seeds 2125–2132 for the 8-session robustness study |
+| Latency | 250 µs order entry, 150 µs market data and execution reports |
+| Quoting | 5-lot post-only quotes, inventory limit 60 lots, 60 s warm-up, 1 h of trading |
+| Fees | 0.20 tick/lot maker rebate, 0.30 tick/lot taker fee |
+| GLFT parameters | Risk aversion γ = 0.1; (A, k) recalibrated from the tape every 60 s; σ by EWMA |
+
+**In-sample calibration.**
+
+* **Fill intensity.** Λ(δ) = 12.234 · e^(−1.587 δ) per second, with δ in ticks (log-linear
+  fit, R² = 0.988).
+* **Micro-price.** The Stoikov chain is estimated from 25,137 transitions on 250 ms samples, and
+  its series converges in 20 terms. The adjustment is antisymmetric and monotone in the queue
+  imbalance I, and stays inside the half-spread:
+
+  | I | 0.05 | 0.15 | 0.25 | 0.35 | 0.45 | 0.55 | 0.65 | 0.75 | 0.85 | 0.95 |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | g*(I, S = 1 tick) | −0.404 | −0.306 | −0.213 | −0.125 | −0.041 | 0.041 | 0.125 | 0.213 | 0.306 | 0.404 |
+  | first-order g₁ | −0.419 | −0.321 | −0.223 | −0.130 | −0.043 | 0.043 | 0.130 | 0.223 | 0.321 | 0.419 |
+
+* **Linear alpha.** The 5-second mid-change forecast is
+  E[Δmid₅ₛ] = −0.097 + 1.152·g* + 0.232·flow + 0.371·depth_imbalance, with in-sample R² = 0.266.
+  Here *flow* is a continuous-time EWMA of signed aggressor volume, and *depth_imbalance* is
+  (Q_b − Q_a)/(Q_b + Q_a) over the top five levels.
+
+**Single out-of-sample session** (seed 2025). In the table:
+
+* **Edge** is the average number of ticks earned per lot against the mid just before the fill.
+* **mk(h)** is the mid move h seconds after the fill, signed in the market maker's favour.
+* **O/T** is the order-to-trade ratio.
+
+| Strategy | PnL (\$) | Max DD (\$) | Fills | Volume (lots) | Edge | mk(0.1s) | mk(1s) | mk(5s) | mk(30s) | mean \|inv\| | O/T |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| Naive (join the touch) | −19,076 | 19,533 | 6,319 | 15,050 | 0.584 | 0.395 | 0.145 | −0.615 | −1.462 | 40.9 | 0.84 |
+| Avellaneda–Stoikov | +259 | 139 | 905 | 2,356 | 1.112 | 0.499 | 0.309 | 0.003 | 0.005 | 2.1 | 8.96 |
+| GLFT, mid | −12,587 | 12,667 | 5,794 | 13,739 | 0.610 | 0.411 | 0.132 | −0.576 | −1.255 | 23.8 | 2.14 |
+| GLFT, size-weighted mid | −12,639 | 12,843 | 3,830 | 10,264 | 0.672 | 0.488 | 0.211 | −0.674 | −1.688 | 22.2 | 262.47 |
+| GLFT, Stoikov micro-price | −6,598 | 6,974 | 3,724 | 9,204 | 0.776 | 0.512 | 0.188 | −0.599 | −1.070 | 17.6 | 1.26 |
+| **GLFT, linear alpha** | **+2,531** | **1,207** | 2,798 | 6,567 | 0.527 | 0.480 | **0.535** | **0.895** | **+1.006** | 29.5 | 2.73 |
+
+At the end of the session, the GLFT alpha maker's online calibration reads A = 32.0 /s,
+k = 3.45 /tick and σ = 0.707 ticks/√s. The fitted intensity is steeper than the in-sample
+estimate because the strategy's own quotes change which depths get hit.
+
+**Robustness over 8 independent out-of-sample sessions.**
+
+* **SR/session** is the mean over the standard deviation of session PnL. It is not annualised
+  (see the note below).
+* **PSR** is the Probabilistic Sharpe Ratio (Bailey & López de Prado 2012), P[true SR > 0],
+  given 8 observations and their skewness and kurtosis.
+
+| Strategy | PnL/h (\$) ± s.e. | SR/session | PSR | mk(30s) ± s.e. | Edge ± s.e. | Profitable sessions |
+|---|---|---|---|---|---|---|
+| Naive (join the touch) | −16,483 ± 1,232 | −4.73 | 0.000 | −1.339 ± 0.083 | 0.588 ± 0.005 | 0/8 |
+| Avellaneda–Stoikov | +149 ± 40 | 1.32 | 0.989 | −0.142 ± 0.029 | 1.131 ± 0.003 | 7/8 |
+| GLFT, mid | −13,078 ± 510 | −9.07 | 0.000 | −1.208 ± 0.060 | 0.606 ± 0.005 | 0/8 |
+| GLFT, Stoikov micro-price | −6,654 ± 385 | −6.11 | 0.011 | −1.109 ± 0.062 | 0.743 ± 0.004 | 0/8 |
+| **GLFT, linear alpha** | **+8,919 ± 1,375** | **2.29** | **1.000** | **+1.116 ± 0.132** | 0.535 ± 0.003 | **8/8** |
+
+**Latency sensitivity** of GLFT with the alpha fair value, over 8 sessions for each setting. The
+feed latency is 0.6 × the order latency.
+
+| Order latency | PnL/h (\$) ± s.e. | SR/session | mk(30s) ± s.e. | Mean fills |
+|---|---|---|---|---|
+| 10 µs | 7,885 ± 895 | 3.12 | 1.104 ± 0.127 | 2,676 |
+| 100 µs | 7,650 ± 782 | 3.46 | 1.049 ± 0.098 | 2,626 |
+| 1 ms | 7,270 ± 761 | 3.38 | 0.986 ± 0.123 | 2,642 |
+| 10 ms | 8,696 ± 896 | 3.43 | 1.040 ± 0.148 | 2,604 |
+| 50 ms | 6,543 ± 1,089 | 2.13 | 1.160 ± 0.125 | 2,506 |
+| 200 ms | 4,071 ± 827 | 1.74 | 0.562 ± 0.089 | 2,263 |
+
+**Findings.**
+
+1. **Joining the touch is dominated by adverse selection.** The naive maker earns 0.59 ticks per
+   lot against the pre-fill mid, roughly half the one-tick spread. Within 30 seconds the mid has
+   moved 1.3–1.5 ticks against it. The markout curve crosses zero between 1 s and 5 s, which is
+   the time informed flow needs to move the mid toward the efficient price.
+2. **The GLFT closed form inherits the problem.** Its optimal depths are measured from a fair
+   price. When that fair price is the mid, GLFT quotes close to the touch in this large-tick
+   market and is adversely selected like the naive maker. Inventory skew reduces its average
+   position from 40.9 to 23.8 lots, but its markouts are almost unchanged.
+3. **Avellaneda–Stoikov is profitable only because it trades rarely.** Its total spread is
+   γσ²τ + (2/γ)·ln(1 + γ/k). With the calibrated parameters that keeps it behind the touch,
+   giving 905 fills against 6,319 for the naive maker. It captures 1.1 ticks per lot with almost
+   no adverse selection, but earns only \$149 ± 40 per hour.
+4. **The Stoikov micro-price halves the loss but is not enough.** The micro-price conditions only
+   on level-1 imbalance and spread. It improves edge from 0.61 to 0.74–0.78 ticks per lot, and
+   cuts the loss from −\$13,078 to −\$6,654 per hour. The 30-second markout is still −1.1 ticks.
+5. **A short-horizon forecast reverses adverse selection.** The fair value becomes mid + α̂,
+   where α̂ combines the micro-price with signed-flow and multi-level depth features and is capped
+   at 2 ticks. The maker then leans away from informed flow: it is filled mostly when the
+   forecast says the fill is favourable. The 30-second markout becomes +1.12 ± 0.13 ticks per
+   lot, and every one of the 8 sessions is profitable.
+6. **Quote stability matters.** The size-weighted mid moves on every queue change. It triggers
+   cancel/replace on nearly every update (O/T = 262) without improving markouts. Requote
+   hysteresis cannot rescue a fair value that is this noisy.
+7. **The edge is insensitive to latency below 10 ms, and halves by 200 ms.** The forecast horizon
+   is 5 s, and the simulated market has no competing low-latency liquidity providers, so latency
+   costs little until it becomes a meaningful fraction of the signal's decay time.
+
+**Note on Sharpe ratios.** Each session is an independent draw from a stationary simulated
+market, so annualising SR/session by √(252 × 6.5) ≈ 40.5 would satisfy the i.i.d. assumption by
+construction. A real market has no such guarantee: regimes change and competitors adapt. The
+annualised figure would describe the simulator more than the strategy, so it is not reported.
+The backtester likewise reports no within-session Sharpe ratio, because 60 one-minute PnL
+increments from one stationary hour cannot support an annual figure.
+
+### 2.2 Empirical properties of the simulated market
+
+The simulator is calibrated so that its output reproduces the stylized facts of electronic
+limit-order markets. Source: `qm_microstructure 4 11`, a 4-hour session with 433,752 events,
+137,800 trades and 301,535 lots traded.
+
+**Mid-price returns** (in ticks):
+
+| Horizon | Std | Skewness | Excess kurtosis | acf(r, 1) | acf(\|r\|, 1) |
 |---|---|---|---|---|---|
-| Naive (join touch) | −16,483 ± 1,232 | −4.73 | 0.00 | −1.34 | 0/8 |
-| Avellaneda–Stoikov | +149 ± 40 | 1.32 | 0.99 | −0.14 | 7/8 |
-| GLFT (mid) | −13,078 ± 510 | −9.07 | 0.00 | −1.21 | 0/8 |
-| GLFT (Stoikov micro-price) | −6,654 ± 385 | −6.11 | 0.01 | −1.11 | 0/8 |
-| **GLFT (linear alpha)** | **+8,919 ± 1,375** | **2.29** | **1.00** | **+1.12** | **8/8** |
+| 1 s | 0.803 | −0.136 | 11.49 | 0.061 | 0.282 |
+| 10 s | 3.332 | −0.025 | 1.31 | 0.165 | 0.068 |
+| 60 s | 9.431 | 0.239 | 0.24 | 0.006 | −0.055 |
+| 300 s | 19.922 | −0.050 | 0.22 | 0.037 | 0.189 |
 
-Sharpe is measured across independent one-hour sessions and is not annualised, because the
-simulator's hours are independent and stationary in a way real trading hours are not. PSR is
-the Probabilistic Sharpe Ratio (Bailey & López de Prado 2012): the probability that the true
-Sharpe is positive, given only 8 sessions.
+The table shows three effects:
 
-Closed-form market making assumes uninformed fills and loses to informed flow. Leaning quotes on
-a short-horizon alpha (micro-price, signed flow and depth imbalance, fit in-sample) turns adverse
-selection into favourable selection. See [docs/MICROSTRUCTURE.md](docs/MICROSTRUCTURE.md).
+* **Aggregational Gaussianity.** Excess kurtosis decays from 11.5 at 1 s to 0.2 at 60 s.
+* **Volatility clustering.** At 1 s, acf(|r|) = 0.28.
+* **Little linear predictability.** acf(r, 1) is close to zero at 60 s.
 
-**Statistical arbitrage & risk that survive honest evaluation** (`qm_statarb`, `qm_risk`):
+The variance ratio is VR(60) = Var(r₆₀)/(60·Var(r₁)) = 2.30. Short-horizon returns are
+positively autocorrelated because the mid adjusts to the efficient price gradually, through
+informed order flow, rather than instantly. This is the price-discovery lag that makes the
+alpha in §2.1 possible.
 
-| Study | Result |
+**Spread and book shape.** This is a large-tick market:
+
+* The spread is 1 tick 74.7% of the time, 2 ticks 16.1%, 3 ticks 4.9% and 4 or more ticks 4.3%.
+* Average depth at best + l is hump-shaped, as in Bouchaud, Mézard & Potters (2002): 24.1 /
+  32.2 / 28.7 / 24.7 / 21.2 lots on the bid and 23.7 / 32.0 / 29.5 / 25.4 / 22.5 on the ask.
+  Depth peaks one tick behind the touch.
+
+**Order-flow clustering** (Hawkes MLE). The fit uses 84,558 aggressive orders with 2 marks (buy
+and sell). EM converges in 147 iterations, taking 352 ms.
+
+| Quantity | Estimate |
 |---|---|
-| Kalman pairs trading, walk-forward latent-spread model, 2 bps costs | Sharpe 1.48, PSR 1.00, DSR 0.999. The textbook MLE-tuned filter gets −0.41, because it absorbs the spread into the hedge ratio |
-| Avellaneda–Lee PCA stat-arb, 60 names, 5 bps costs | Sharpe 1.38–1.67, DSR ≥ 0.96 after deflating for 6 configurations |
-| Min-variance with N = 100, T = 120: true portfolio vol | sample 28.2% → Ledoit–Wolf 15.5% → Marchenko–Pastur 14.3% (oracle 11.6%) |
-| Rolling 99% VaR on GJR-GARCH data with fat tails | Gaussian and 250d historical rejected by Kupiec (p < 0.01); GARCH-filtered HS passes (p = 0.69) |
+| Baseline μ (buy, sell) | 0.811, 0.797 /s |
+| Decay β | 1.878 /s |
+| Branching matrix G | [[0.719, 0.000], [0.000, 0.733]]; spectral radius 0.733 |
+| Log-likelihood, Hawkes vs Poisson | 29,738.8 vs 6,516.2 (LR = 46,445 on 5 extra parameters) |
+| Time-rescaled residual KS, Hawkes | buy D = 0.0074 (p = 0.020); sell D = 0.0055 (p = 0.146) |
+| Time-rescaled residual KS, Poisson | buy D = 0.1775; sell D = 0.1864 (p < 10⁻¹⁰⁰) |
 
-**Validated against the literature and reference libraries.** A few examples:
+Self-excitation accounts for about 72% of aggressive orders. The Poisson null is rejected
+overwhelmingly. The bivariate exponential Hawkes model fits sells but not quite buys (p = 0.02).
+That is expected: the generator superposes Hawkes liquidity flow with state-dependent informed
+flow, which no Hawkes process represents exactly.
 
-| Check | QMarket | Reference |
+**Volatility signature plot.** Realised variance of the mid per hour, against a latent efficient
+price whose variance is 5,184 ticks²/h:
+
+| Sampling interval | 0.1 s | 1 s | 5 s | 10 s | 30 s | 60 s | TSRV (K = 300) |
+|---|---|---|---|---|---|---|---|
+| RV per hour (ticks²) | 2,824.8 | 2,289.3 | 3,218.6 | 4,085.0 | 4,899.7 | 5,206.7 | **4,906.6** |
+
+RV sampled every second captures only 44% of the efficient variance, because the mid is sticky
+in a large-tick market. The Two-Scales Realised Variance (Zhang, Mykland & Aït-Sahalia 2005)
+recovers 94.7% of it from 100 ms data. The Roll (1984) estimator gives an effective spread of
+0.885 ticks from trade prices.
+
+**Price impact of order-flow imbalance** (Cont, Kukanov & Stoikov 2014). The regression is
+ΔP = β·OFI + ε over non-overlapping windows:
+
+| Window | β (ticks/lot) | R², best level | R², 5-level integrated OFI |
+|---|---|---|---|
+| 1 s | 0.0194 | 0.260 | 0.597 |
+| 10 s | 0.0230 | 0.685 | 0.784 |
+| 60 s | 0.0257 | 0.823 | 0.874 |
+
+Impact is linear in OFI. Integrating OFI over five levels (Xu, Gould & Howison 2019) more than
+doubles the explained variance at 1 s.
+
+### 2.3 Optimal execution
+
+Almgren–Chriss liquidation of 1,000,000 shares over one day in 50 slices. The volatility and
+impact parameters are those of the original paper's numerical example: σ = 0.95,
+η = 2.5×10⁻⁶, γ = 2.5×10⁻⁷ and ε = 0.0625.
+
+| λ (risk aversion) | E[cost] (\$) | sd[cost] (\$) | κT | Holdings at T/2 |
+|---|---|---|---|---|
+| 0 | 2,685,000 | 540,249 | 0.000 | 50.0% |
+| 1×10⁻⁷ | 2,685,072 | 538,913 | 0.190 | 49.8% |
+| 5×10⁻⁷ | 2,686,750 | 533,674 | 0.425 | 48.9% |
+| 1×10⁻⁶ | 2,691,771 | 527,347 | 0.601 | 47.8% |
+| 5×10⁻⁶ | 2,817,298 | 484,224 | 1.344 | 40.5% |
+| 2×10⁻⁵ | 3,743,114 | 390,058 | 2.688 | 24.4% |
+
+At λ = 10⁻⁶, a 20,000-path Monte-Carlo simulation of the implementation shortfall gives a mean
+of \$2,688,634 (closed form \$2,691,771) and a standard deviation of \$523,724 (closed form
+\$527,347).
+
+### 2.4 Derivatives pricing and volatility
+
+Source: `qm_pricing`. Full method descriptions are in [docs/PRICING.md](docs/PRICING.md).
+
+**Heston: Fourier-cosine expansion against independent references.** The parameters are
+v₀ = 0.04, κ = 1.5, θ = 0.04, σ = 0.8 and ρ = −0.75, which violate the Feller condition.
+
+| Strike | COS (N = 1,024) | Gil-Pelaez quadrature | \|diff\| | QE Monte Carlo ± s.e. | Implied vol |
+|---|---|---|---|---|---|
+| 70 | 0.96040292 | 0.96040292 | 5.4e-10 | 0.948578 ± 0.0107 | 28.07% |
+| 85 | 2.32913404 | 2.32913404 | 5.4e-10 | 2.313520 ± 0.0172 | 22.18% |
+| 100 | 7.45174270 | 7.45174270 | 5.4e-10 | 7.451798 ± 0.0148 | 16.25% |
+| 115 | 1.04584672 | 1.04584672 | 5.4e-10 | 1.039531 ± 0.0077 | 11.93% |
+| 130 | 0.11814031 | 0.11814031 | 5.4e-10 | 0.115649 ± 0.0031 | 12.15% |
+
+COS converges exponentially. The error at K = 90 is 2.7e-1 at N = 32, then 5.5e-2, 3.7e-4,
+1.1e-4 and 6.6e-8, reaching 5.4e-10 at N = 1,024. On the Fang & Oosterlee (2008) benchmark,
+COS and the quadrature reference agree to 5×10⁻¹⁰ at 5.7851554344. The published value is
+5.785155450.
+
+**Heston calibration** to 35 implied-vol quotes with 5 bp Gaussian noise, by bounded
+Levenberg–Marquardt on vega-normalised residuals. It takes 51 iterations and 289 ms. Truth
+against fitted: v₀ 0.0320 / 0.0320, κ 2.100 / 2.070, θ 0.0500 / 0.0502, σ 0.620 / 0.617,
+ρ −0.680 / −0.6805. The implied-vol RMSE is 4.52 bp, below the 5 bp noise floor.
+
+**Variance reduction** for an arithmetic Asian call with 16 fixings:
+
+| Estimator | Price ± s.e. | Variance reduction per unit cost |
 |---|---|---|
-| Heston COS (Fang & Oosterlee 2008 benchmark) | 5.7851554344 | 5.785155450 |
-| Longstaff–Schwartz American put, S=36 K=40 | 4.4718 ± 0.0043 | 4.472 (LS 2001, Table 1) |
-| Implied-vol round trip, 1d–10y, 2%–400% vol | < 1e-10 | — |
-| Hawkes EM (μ, n, β) = (0.5, 0.5, 1.6) | (0.498, 0.489, 1.571) | ground truth |
-| Rough Bergomi ATM skew slope, H = 0.07 | −0.46 | H − ½ = −0.43 |
-| Almgren–Chriss E[cost], closed form vs MC | 2,691,771 vs 2,688,634 | — |
-| Matching engine vs brute-force reference | identical on 20k random ops | — |
-| ADF / Engle–Granger / Johansen statistics | match to 1e-4 / 1e-4 / 1e-3 | statsmodels |
-| Ledoit–Wolf shrinkage, GARCH(1,1) MLE | 1e-8 relative / ±1e-3 on (α, β) | scikit-learn / arch |
+| Plain Monte Carlo, 200k paths | 8.374234 ± 0.028308 | 1.0× |
+| Antithetic | 8.348486 ± 0.021220 | 1.8× |
+| Antithetic + geometric-Asian control variate | 8.341939 ± 0.001189 | 566.7× |
+| RQMC Sobol′, incremental construction (16 × 8,192) | 8.342660 ± 0.002843 | 151.3× |
+| RQMC Sobol′ + Brownian bridge | 8.342187 ± 0.001462 | 571.7× |
+
+The Brownian bridge sends the dominant variance directions to the best-distributed Sobol′
+coordinates. That makes RQMC 3.8× more efficient than incremental path construction.
+
+**American put** (S = 36, K = 40, r = 6%, σ = 20%, T = 1; Longstaff & Schwartz 2001, Table 1):
+
+| Method | Price |
+|---|---|
+| European (Black–Scholes) | 3.84431 |
+| Leisen–Reimer, 51 / 201 / 1,001 steps | 4.47673 / 4.48431 / 4.48619 |
+| Cox–Ross–Rubinstein, 51 / 201 / 1,001 steps | 4.49145 / 4.48730 / 4.48663 |
+| Longstaff–Schwartz, Laguerre basis, 50 dates, 200k paths | 4.47176 ± 0.00428 (paper: 4.472) |
+| Longstaff–Schwartz, monomial basis | 4.47152 ± 0.00428 |
+
+The early-exercise premium is 0.64188. LSM is biased low, because its exercise policy is
+estimated and therefore sub-optimal.
+
+**Rough Bergomi** (H = 0.07, η = 1.9, ρ = −0.9, ξ₀ = 0.0235), simulated with the hybrid scheme
+using 128 steps and 60,000 paths. Rough volatility predicts an ATM skew that scales as
+T^(H−1/2) = T^(−0.43):
+
+| Maturity T | 0.02 | 0.08 | 0.32 | 1.28 |
+|---|---|---|---|---|
+| ATM skew \|∂σ/∂k\| | 0.9219 | 0.4947 | 0.2653 | 0.1388 |
+| Local log-log slope | | −0.449 | −0.449 | −0.467 |
+
+The simulated term structure follows the power law over two orders of magnitude in maturity.
+That is the empirical feature diffusive stochastic-volatility models cannot reproduce.
+
+**Smile models and arbitrage.**
+
+* **SABR.** A fit with β = 0.5 recovers α = 0.04507, ρ = −0.3004 and ν = 0.5475 against truth
+  0.045 / −0.300 / 0.550, with a residual RMSE of 2.32 bp.
+* **SVI.** Fits to four Heston maturity slices have RMSE(w) between 7.8e-5 and 2.6e-4. All
+  slices are free of butterfly arbitrage (min g(k) between 0.225 and 0.261) and of calendar
+  arbitrage between slices.
+* **Arbitrage detection.** The Durrleman detector flags the Gatheral–Jacquier counter-example:
+  min g = −0.0329 at k = 0.879.
+* **SSVI.** A power-law SSVI surface (ρ = −0.55, η = 0.85, γ = 0.40) satisfies both sufficient
+  no-arbitrage conditions, and its Dupire local volatility is computed directly from total
+  implied variance.
+
+### 2.5 Statistical arbitrage
+
+Source: `qm_statarb`, seed 2718. The data are synthetic markets with known ground truth, so
+estimators can be scored against the true parameters. Details are in
+[docs/STATARB_RISK.md](docs/STATARB_RISK.md).
+
+**Cointegration diagnostics.** The pair is simulated with a hedge ratio that drifts as a random
+walk.
+
+| Test | Statistic | p-value | 5% critical value | Decision |
+|---|---|---|---|---|
+| ADF, x (constant, AIC lags) | −2.1990 | 0.2066 | −2.8627 | unit root not rejected |
+| ADF, y | −2.4010 | 0.1415 | −2.8627 | unit root not rejected |
+| ADF, true spread | −10.1411 | 0.0000 | −2.8627 | stationary |
+| Engle–Granger y ~ x, first 500 days | −3.9622 | 0.0081 | −3.3484 | cointegrated (β̂ = 1.399) |
+| Engle–Granger y ~ x, first 2,520 days | −4.7582 | 0.0004 | −3.3386 | cointegrated (β̂ = 1.472) |
+| Engle–Granger y ~ independent random walk | −2.4294 | 0.3111 | −3.3386 | not cointegrated |
+
+Johansen's test on (y, x, independent walk) selects cointegration rank 1. The trace statistic is
+36.96 against a 95% quantile of 29.80 for rank 0, and 10.73 against 15.49 for rank ≤ 1. The
+exact OU MLE on the true spread gives a half-life of 8.48 days (true 8.31). The Lo–MacKinlay
+VR(10) is 0.729 with robust z* = −3.98, and the DFA exponent is 0.299.
+
+**Kalman-filter pairs trading** (2 bps costs, trading after a 500-day calibration window):
+
+| Model | Sharpe | Sortino | CAGR | Max DD | Trades | PSR | DSR | Sharpe 95% CI (stationary bootstrap) |
+|---|---|---|---|---|---|---|---|---|
+| **Latent AR(1) spread, walk-forward MLE** | **1.48** | 2.37 | 3.98% | 2.43% | 49 | 1.000 | 0.999 | [0.94, 1.99] |
+| Latent AR(1) spread, single calibration | 0.29 | 0.41 | 0.98% | 3.37% | 15 | 0.791 | 0.404 | [−0.25, 0.80] |
+| Random-walk coefficients, MLE noise | −0.41 | −0.58 | −0.96% | 10.26% | 428 | 0.122 | 0.013 | [−1.00, 0.15] |
+| Random-walk coefficients, hand-tuned noise | 1.38 | 2.28 | 3.02% | 2.32% | 99 | 1.000 | 0.998 | [0.91, 1.86] |
+
+**Finding.** The textbook dynamic hedge-ratio model, y = α_t + β_t·x with random-walk
+coefficients, fails when its noise variances are estimated by maximum likelihood. The
+likelihood is maximised by letting α_t absorb the persistent spread. One-step-ahead forecasts
+are then excellent, but no residual is left to trade, and the Sharpe ratio is −0.41.
+
+Modelling the spread as its own AR(1) state, y = α + β_t·x + s_t + e_t with s_t = φ·s_{t−1} + η_t,
+separates mean reversion from hedge-ratio drift through their different dynamics. Over 32
+walk-forward recalibrations this model estimates φ = 0.941 (true 0.92), and it matches the
+hand-tuned model without hand tuning.
+
+The hedge-ratio drift variance q_β is weakly identified on 750 observations. Its MLE collapses
+to zero (3×10⁻¹⁶ against a true 4×10⁻⁶). Re-anchoring (α, β) to OLS on the trailing window at
+each recalibration keeps the mean absolute hedge-ratio error at 0.032.
+
+**Avellaneda–Lee (2010) PCA residual reversion.** The universe has 60 names, 3 statistical
+factors and 1,500 days, with idiosyncratic OU components where κ ∈ [8, 30] per year:
+
+| s-score entry threshold | Sharpe, 0 bps | Sharpe, 5 bps | DSR, 5 bps | Sharpe 95% CI, 5 bps |
+|---|---|---|---|---|
+| 1.00 | 2.36 | 1.38 | 0.960 | [0.71, 2.05] |
+| 1.25 | 2.45 | 1.61 | 0.988 | [0.95, 2.36] |
+| 1.50 | 2.44 | 1.67 | 0.992 | [1.03, 2.31] |
+
+The Deflated Sharpe Ratio (Bailey & López de Prado 2014) corrects each Sharpe for the six
+configurations tried. At the paper's threshold of 1.25:
+
+* about 21 positions are open on average;
+* three factors explain 35.7% of the variance;
+* the median residual half-life is 5.1 days;
+* turnover is 0.27 per day.
+
+Both strategies are tested to show no edge on independent random walks.
+
+### 2.6 Portfolio construction and risk
+
+Source: `qm_risk`, seed 7.
+
+**Covariance estimation in high dimensions.** The table gives the true volatility of the
+global minimum-variance portfolio built from each estimator, for N = 100 assets. The oracle,
+which knows the true covariance, achieves 11.645%.
+
+| T (days) | Sample covariance | Ledoit–Wolf (identity) | Ledoit–Wolf (constant correlation) | Marchenko–Pastur clipping |
+|---|---|---|---|---|
+| 120 | 28.156% (cond 10,770) | 15.522% (δ = 0.072) | 14.503% (δ = 0.417) | **14.292%** (cond 182) |
+| 250 | 14.873% | 14.000% | **13.508%** | 13.704% |
+| 1,000 | 12.269% | 12.242% | **12.231%** | 13.176% |
+
+When N/T approaches 1, the sample covariance's estimation error dominates. The optimiser
+concentrates on spurious low-variance directions, and true risk is 2.4× the oracle. Shrinkage
+and random-matrix denoising remove most of that excess. With abundant data (T = 1,000)
+eigenvalue clipping discards real structure and becomes the worst of the four estimators.
+
+**Allocation** on a 30-asset, 5-sector universe, estimated on 500 days and evaluated on the next
+500 days:
+
+| Portfolio | Out-of-sample vol | True vol | Max weight | Max risk contribution / average |
+|---|---|---|---|---|
+| Equal weight | 17.20% | 17.04% | 0.033 | 1.25 |
+| Inverse volatility | 16.94% | 16.79% | 0.049 | 1.20 |
+| Minimum variance | 14.95% | 14.91% | 0.370 | 11.11 |
+| Minimum variance, long-only | 15.58% | 15.43% | 0.288 | 8.64 |
+| Equal risk contribution | 16.97% | 16.78% | 0.045 | **1.00** |
+| Hierarchical risk parity | 16.64% | 16.49% | 0.084 | 1.97 |
+
+HRP's quasi-diagonalisation recovers the five sector blocks exactly from the correlation
+structure.
+
+**VaR model risk.** Rolling one-day 99% VaR on 3,500 days of GJR-GARCH returns with fat-tailed
+shocks (annual volatility 13.5%, excess kurtosis 3.27), backtested over 2,500 days:
+
+| Model | Exceptions | Rate (target 1%) | Avg VaR | Avg ES | Kupiec p | Christoffersen independence p | Conditional coverage p |
+|---|---|---|---|---|---|---|---|
+| Historical, 1,000 days | 27 | 1.08% | 2.177% | 2.830% | 0.692 | 0.298 | 0.537 |
+| Gaussian, 1,000 days | 41 | 1.64% | 1.945% | 2.231% | **0.003** | 0.181 | **0.005** |
+| Cornish–Fisher, 1,000 days | 18 | 0.72% | 2.467% | 3.389% | 0.139 | 0.609 | 0.293 |
+| Historical, 250 days | 44 | 1.76% | 1.991% | 2.428% | **0.0006** | 0.209 | **0.001** |
+| Filtered HS, GARCH(1,1) | 27 | 1.08% | 2.019% | 2.406% | 0.692 | 0.443 | 0.688 |
+| Filtered HS, GJR-GARCH(1,1) | 22 | 0.88% | 2.000% | 2.375% | 0.538 | 0.532 | 0.681 |
+
+The Gaussian model under-covers fat tails. Short-window historical simulation lags volatility
+regimes. Filtered historical simulation scales standardised residuals by today's conditional
+volatility. It reaches nominal coverage while holding less average capital than the 1,000-day
+historical model.
+
+**Tail shape at equal covariance.** Monte-Carlo VaR of a 5-asset portfolio under Gaussian and
+multivariate Student-t(4) returns with the same covariance:
+
+| Confidence | Gaussian VaR / ES | Student-t(4) VaR / ES |
+|---|---|---|
+| 95% | 2.144% / 2.708% | 1.965% / 2.966% |
+| 99% | 3.070% / 3.517% | 3.509% / 4.841% |
+| 99.9% | 4.095% / 4.463% | 6.606% / 8.791% |
+
+The fat-tailed model is less risky at 95% but 61% riskier at 99.9%. Matching volatility does not
+match tail risk.
 
 ---
 
-## Build
+## 3. Methods
 
-Requires CMake ≥ 3.20 and a C++20 compiler (GCC ≥ 12 or Clang ≥ 15). There are no third-party
+The equations below are the ones implemented. Notation follows the cited papers.
+
+### 3.1 Numerical core
+
+* **Random numbers.** xoshiro256** seeded by SplitMix64, with `jump()` giving 2¹²⁸ independent
+  streams. Normals use the Marsaglia polar method. Poisson draws use Hörmann's PTRS for means
+  of 10 or more and Knuth's multiplication method below that. Bounded integers use Lemire's
+  multiply-shift.
+* **Special functions.**
+  * Normal CDF via `erfc`, accurate in both tails.
+  * Inverse normal CDF by Acklam's rational approximation followed by one Halley step, accurate
+    to near machine precision.
+  * Regularised incomplete beta and gamma functions by Lentz continued fractions.
+  * Student-t and χ² distributions.
+* **Linear algebra.**
+  * Cholesky and LU with partial pivoting.
+  * Jacobi eigen-decomposition of symmetric matrices, with eigenvalues sorted.
+  * Householder QR least squares.
+  * Nearest symmetric positive-definite repair.
+* **Optimisation.**
+  * Brent root finding and bracketed Newton.
+  * Golden-section search.
+  * Adaptive Nelder–Mead (Gao & Han 2012).
+  * Levenberg–Marquardt with Nielsen damping updates and box constraints by projection.
+
+### 3.2 Matching engine
+
+| Component | Design | Cost |
+|---|---|---|
+| Price levels | Dense ladder indexed by integer tick within a fixed band | O(1) |
+| Queue at a level | Intrusive doubly linked FIFO (price-time priority) | O(1) add, cancel and fill |
+| Best price after a level empties | 3-level hierarchical bitset (64³ = 262,144 ticks), using `tzcnt`/`lzcnt` | O(1): three word scans |
+| Order lookup | Open addressing, Fibonacci hashing, linear probing, backward-shift deletion (no tombstones) | O(1) expected |
+| Memory | Fixed-capacity object pool with an intrusive free list; no allocation on the hot path | O(1) |
+| Event dispatch | Listener as a template parameter, statically dispatched; `NullListener` costs nothing | — |
+
+* **Order types.** Limit (GTC); Market; IOC; FOK, which is pre-checked against executable
+  liquidity; PostOnly, which is rejected if it would cross.
+* **Self-trade prevention.** The resting order is cancelled.
+* **Amendments.** A quantity reduction keeps queue priority. A price change is a cancel/replace
+  and loses it.
+* **Queue position.** `queue_ahead(id)` returns an order's exact place in its queue.
+
+**Correctness.** Each order type has unit tests. A randomized differential test runs 20,000
+random limit, IOC and cancel operations through the engine and through a brute-force reference
+matcher. It requires identical trade sequences (maker, taker, price and quantity) and identical
+depth at every price after every operation. The bitset and the hash map have their own
+brute-force cross-checks.
+
+### 3.3 Hawkes processes
+
+A D-dimensional Hawkes process with exponential kernels has conditional intensity
+
+```math
+\lambda_i(t) = \mu_i + \sum_{j=1}^{D} \sum_{t^j_k < t} \alpha_{ij}\, e^{-\beta_{ij}(t - t^j_k)}.
+```
+
+The branching matrix is $G_{ij} = \alpha_{ij}/\beta_{ij}$. The process is stationary if and only
+if the spectral radius $\rho(G) < 1$, which is computed by power iteration. The stationary
+intensity is then $\bar\lambda = (I - G)^{-1}\mu$.
+
+* **Simulation.** Ogata (1981) thinning, using the current total intensity as the dominating
+  rate. This is valid because exponential kernels only decay between events.
+* **Likelihood.** The exact log-likelihood is
+  $\ell = \sum_i \big[\sum_k \log\lambda_i(t^i_k) - \int_0^T \lambda_i(s)\,ds\big]$. It is
+  evaluated in O(N·D²) with the recursion of Ozaki (1979).
+* **Estimation.** Expectation–maximisation (Veen & Schoenberg 2008; Lewis & Mohler 2011) with a
+  shared decay β. The E-step sufficient statistics come from two recursions, so the N×N
+  branching probabilities are never formed:
+
+```math
+R_{ij} \leftarrow e^{-\beta\Delta}\,R_{ij}, \qquad
+U_{ij} \leftarrow e^{-\beta\Delta}\,(U_{ij} + \Delta\,R_{ij}),
+```
+
+  Here R accumulates $\sum e^{-\beta(t - t_l^j)}$ and U accumulates
+  $\sum (t - t_l^j)\,e^{-\beta(t - t_l^j)}$. The M-step updates μ, α and β in closed form.
+* **Goodness of fit.** By the time-rescaling theorem (Brown et al. 2002), the compensator
+  increments $\tau_k = \int_{t_{k-1}}^{t_k}\lambda_i(s)\,ds$ are i.i.d. Exp(1) under the
+  correct model. They are tested with Kolmogorov–Smirnov.
+
+### 3.4 Agent-based market simulator
+
+The simulator superposes four mechanisms. Each one reproduces a documented empirical feature.
+
+| Mechanism | Model | Default parameters | Empirical motivation |
+|---|---|---|---|
+| Liquidity flow | 4-d Hawkes over {market buy, market sell, limit buy, limit sell} | μ = (0.5, 0.5, 4, 4)/s, β = 3/s. Self-excitation 0.30 for market orders and 0.20 for limit orders; market → opposite-side limit 0.40 | Herding and book resilience (Large 2007; Bacry, Mastromatteo & Muzy 2015) |
+| Placement | Distance behind the same-side best is Pareto; improves inside a wide spread with probability 0.25 | Tail index 0.8, scale 1.5 ticks, maximum 30 ticks | Power-law placement (Bouchaud, Mézard & Potters 2002; Zovko & Farmer 2002) |
+| Cancellation | Each resting order dies at rate δ, sampled exactly by thinning a lazily pruned id list | δ = 0.04 /s per order | Zero-intelligence order books (Smith, Farmer, Gillemot & Krishnamurthy 2003) |
+| Informed flow | Latent efficient price F_t is a Brownian motion. Informed IOC limits capped at F arrive at a rate proportional to the mispricing beyond a threshold | σ_F = 1.2 ticks/√s; 3 orders/s per tick beyond 0.5 ticks | Price discovery and adverse selection (Glosten–Milgrom, Kyle) |
+
+Order sizes are lognormal: means of 4 lots for limits, 3 for market orders and 4 for informed
+orders. Throughput is about 4.4–5.1 million events per second, 145,000–170,000× real time.
+
+### 3.5 Microstructure signals
+
+* **Micro-price** (Stoikov 2018). The state is x = (imbalance bucket, spread). It is modelled as
+  a Markov chain estimated from fixed-interval book samples, and symmetrised under
+  I → 1 − I, ΔM → −ΔM:
+
+```math
+P^{\text{micro}} = M + g^*(I,S), \qquad g^* = \sum_{i\ge 0} B^{\,i} g_1, \qquad
+g_1 = (\mathbf{1} - Q)^{-1} R\,K, \qquad B = (\mathbf{1} - Q)^{-1} T,
+```
+
+  * Q is the transition matrix restricted to moves where the mid does not change.
+  * R gives the probabilities that the mid moves by each k ∈ K.
+  * T gives the transitions in which the mid moved.
+
+* **Order-flow imbalance** (Cont, Kukanov & Stoikov 2014). The per-event contribution at a
+  level is
+
+```math
+e_n = \mathbb{1}\{P^b_n \ge P^b_{n-1}\}q^b_n - \mathbb{1}\{P^b_n \le P^b_{n-1}\}q^b_{n-1}
+    - \mathbb{1}\{P^a_n \le P^a_{n-1}\}q^a_n + \mathbb{1}\{P^a_n \ge P^a_{n-1}\}q^a_{n-1}.
+```
+
+  OFI over a window is $\sum e_n$, accumulated per level and as an integrated multi-level sum
+  (Xu, Gould & Howison 2019).
+* **VPIN** (Easley, López de Prado & O'Hara 2012). It uses equal-volume buckets and bulk-volume
+  classification, $V^B = V\,\Phi(\Delta P/\sigma_{\Delta P})$, and averages
+  $|V^S - V^B|/V$ over a rolling window of buckets.
+* **Realised measures.**
+  * Realised variance and the signature plot.
+  * Bipower variation, $\frac{\pi}{2}\sum |r_i||r_{i-1}|$, which is robust to jumps
+    (Barndorff-Nielsen & Shephard 2004).
+  * Two-Scales RV, $\text{TSRV} = \overline{RV}^{(K)} - \frac{\bar n}{n} RV^{(\text{all})}$
+    (Zhang, Mykland & Aït-Sahalia 2005).
+  * The microstructure-noise variance estimate $RV/(2n)$.
+  * The Roll (1984) spread, $\,2\sqrt{-\text{Cov}(\Delta p_t, \Delta p_{t-1})}$.
+* **Linear alpha.** The features are:
+  * the micro-price adjustment g*;
+  * a continuous-time EWMA of signed aggressor volume;
+  * top-5 depth imbalance.
+
+  The target is the 5-second mid change, fit by OLS. The same `AlphaFeatures` object computes
+  the features during fitting and during live quoting, so research and trading cannot diverge.
+
+### 3.6 Market making and execution
+
+* **Avellaneda & Stoikov (2008).** For inventory q, the reservation price and total spread are
+
+```math
+r = s - q\,\gamma\sigma^2\tau, \qquad \delta^a + \delta^b = \gamma\sigma^2\tau + \frac{2}{\gamma}\ln\!\Big(1 + \frac{\gamma}{k}\Big).
+```
+
+* **Guéant, Lehalle & Fernandez-Tapia (2013).** These are the asymptotic closed-form quotes of
+  the infinite-horizon problem with fill intensity $\Lambda(\delta) = A e^{-k\delta}$:
+
+```math
+\delta^b(q) = c_1 + \tfrac{2q+1}{2}c_2, \quad \delta^a(q) = c_1 - \tfrac{2q-1}{2}c_2, \quad
+c_1 = \tfrac{1}{\gamma}\ln\!\Big(1+\tfrac{\gamma}{k}\Big), \quad
+c_2 = \sqrt{\tfrac{\sigma^2\gamma}{2Ak}\Big(1+\tfrac{\gamma}{k}\Big)^{1+k/\gamma}}.
+```
+
+  The quotes are placed around a pluggable fair value: the mid, the size-weighted mid, the
+  Stoikov micro-price, or the mid plus the linear alpha capped at ±2 ticks. Quotes are rounded
+  to ticks, protected against crossing, and posted post-only. Cancel/replace has hysteresis.
+* **Online calibration.**
+  * For each aggressive order, the estimator records the deepest level it reaches relative to
+    the pre-trade mid.
+  * Λ(δ) on a depth grid is the rate at which orders reach depth ≥ δ.
+  * (A, k) come from weighted log-linear least squares, re-fit every 60 s.
+  * σ is an EWMA of squared mid increments.
+* **Almgren & Chriss (2000).** For temporary impact η, permanent impact γ, fixed cost ε,
+  volatility σ and risk aversion λ, the optimal holdings are
+
+```math
+x_j = X\,\frac{\sinh\big(\kappa(T - t_j)\big)}{\sinh(\kappa T)}, \qquad
+\frac{2}{\tau^2}\big(\cosh(\kappa\tau) - 1\big) = \frac{\lambda\sigma^2}{\tilde\eta}, \qquad
+\tilde\eta = \eta - \tfrac{1}{2}\gamma\tau.
+```
+
+  The code also gives the expected cost, the variance and the efficient frontier in closed
+  form, plus a Monte-Carlo shortfall simulator for validation.
+
+### 3.7 Backtester
+
+The backtester interleaves simulator events, strategy order arrivals, delayed market data and
+delayed execution reports on one event clock.
+
+* **Order path.** An order sent at time t reaches the matching engine at t + order latency.
+  Fills and acknowledgements are produced by the engine and reach the strategy after the feed
+  latency.
+* **Market data.** It is conflated L2. The strategy receives the newest depth snapshot that is at
+  least feed-latency old, together with the trade prints since its last update.
+* **Strategy view.** Position, cash and order state change only when the corresponding report
+  arrives, so the strategy never sees the true state early. A local pre-trade check enforces a
+  maximum position.
+* **Truth accounting.** The backtester keeps independent truth-side accounting of cash,
+  position, fees and rebates, marked to the true mid. A test checks the identity
+  PnL = cash + position × mid − fees.
+* **Diagnostics.**
+  * PnL and inventory paths, maximum drawdown, fills split into maker and taker, and volume.
+  * Spread capture against the pre-fill mid.
+  * Markouts at 0.1, 1, 5 and 30 s: the adverse-selection curve.
+  * Order-to-trade ratio and number of market-data updates.
+
+### 3.8 Derivatives pricing
+
+* **Black–Scholes–Merton, Black-76 and Bachelier.** Prices and eight Greeks, including vanna and
+  volga, are computed on the forward with `erfc`-based CDFs.
+* **Implied volatility.** The quote is mapped to the out-of-the-money option. The initial guess
+  is Corrado–Miller. The solver is safeguarded Newton on $\log C(\sigma) - \log C^*$, which is
+  concave in σ for OTM options, with a Brent fallback. Prices outside no-arbitrage bounds are
+  rejected.
+* **Heston (1993).**
+  * **Characteristic function.** The "little trap" form of Albrecher et al. (2007), which never
+    crosses the branch cut of the complex logarithm.
+  * **COS expansion** (Fang & Oosterlee 2008). It works on the truncation range
+    $[c_1 - L\sqrt{c_2 + \sqrt{c_4}},\; c_1 + L\sqrt{c_2 + \sqrt{c_4}}]$ with L = 12. The cumulants
+    come from the cumulant generating function. Puts are priced directly and calls by parity.
+  * **Reference.** Gil-Pelaez inversion by composite Gauss–Legendre quadrature.
+  * **Calibration.** Bounded Levenberg–Marquardt on vega-normalised residuals.
+* **Monte Carlo.**
+  * **GBM.** Exact simulation with antithetics.
+  * **Asian options.** A geometric-Asian control variate with the optimal coefficient (Kemna &
+    Vorst 1990).
+  * **Heston.** Andersen's (2008) QE scheme with the martingale-corrected drift.
+  * **RQMC.** Sobol′ points with Joe–Kuo direction numbers in 1,024 dimensions, in Gray-code
+    order, randomised by independent digital shifts, with Brownian-bridge path construction.
+* **American options.**
+  * Leisen–Reimer binomial trees with Peizer–Pratt inversion.
+  * Cox–Ross–Rubinstein trees.
+  * Longstaff–Schwartz regression on in-the-money paths, using Laguerre or monomial bases solved
+    by Householder QR.
+* **SABR.** The Hagan et al. (2002) expansion and the Obloj (2008) correction. Calibration fixes
+  β and fits (α, ρ, ν), with restarts across the ρ–ν ridge.
+* **Rough Bergomi** (Bayer, Friz & Gatheral 2016). The model is
+  $V_t = \xi_0 \exp\big(\eta\widetilde W_t - \tfrac{\eta^2}{2}\operatorname{Var}\widetilde W_t\big)$
+  with $\widetilde W_t = \sqrt{2H}\int_0^t (t-s)^{H-1/2}dW_s$. It is simulated with the hybrid
+  scheme of Bennedsen, Lunde & Pakkanen (2017) with κ = 1:
+  * the most recent cell is integrated exactly through a correlated Gaussian pair;
+  * older cells use a Riemann sum at the optimal evaluation points;
+  * the discrete compensator is exact, so $E[V_t] = \xi_0$ holds with no discretisation bias.
+
+### 3.9 Volatility surfaces
+
+* **Raw SVI** (Gatheral 2004). In total implied variance,
+  $w(k) = a + b\big(\rho(k-m) + \sqrt{(k-m)^2 + \sigma^2}\big)$. Calibration is quasi-explicit
+  (Zeliade 2009). For fixed (m, σ) the slice is linear in (a, d, c) and solved exactly on the
+  cone c ≥ |d|. An outer multi-start Nelder–Mead then searches (m, log σ).
+* **Butterfly arbitrage.** The test is Durrleman's condition
+
+```math
+g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac{1}{4}\Big) + \frac{w''}{2} \ \ge\ 0 .
+```
+
+  **Calendar arbitrage** requires $w_{T_2}(k) \ge w_{T_1}(k)$ for $T_2 > T_1$.
+* **SSVI** (Gatheral & Jacquier 2014). It uses the power-law curvature
+  $\varphi(\theta) = \eta\,\theta^{-\gamma}(1+\theta)^{\gamma - 1}$, with the sufficient
+  conditions of Theorems 4.1 and 4.2.
+* **Dupire local variance** from total implied variance:
+  $\sigma^2_{\text{loc}}(k, T) = \partial_T w / g(k)$.
+
+### 3.10 Econometrics
+
+* **OLS.** Solved by Householder QR. Covariances are classical, White HC0 and Newey–West HAC
+  with the automatic Bartlett bandwidth $\lfloor 4(n/100)^{2/9}\rfloor$. AIC and BIC are
+  reported.
+* **Augmented Dickey–Fuller.** The regression is
+  $\Delta y_t = \gamma y_{t-1} + \sum_{i=1}^{p}\delta_i\Delta y_{t-i} + c + \beta t + \varepsilon_t$.
+  The maximum lag follows Schwert. The lag is selected by AIC or BIC on a common sample. Critical
+  values come from MacKinnon (2010) response surfaces, and p-values from MacKinnon (1994).
+* **Cointegration.**
+  * **Engle–Granger.** The residual ADF statistic is compared with MacKinnon N = k + 1 surfaces.
+  * **Johansen.** A VECM with unrestricted constant, solved as the symmetric eigenproblem
+    $L^{-1}S_{10}S_{00}^{-1}S_{01}L^{-\top}$ with $S_{11} = LL^\top$. It reports trace and
+    maximum-eigenvalue statistics against Osterwald-Lenum quantiles.
+* **Mean reversion.**
+  * The Lo–MacKinlay variance ratio, with homoskedastic z and heteroskedasticity-robust z*.
+  * The Hurst exponent by rescaled range with Anis–Lloyd correction.
+  * DFA-1.
+  * The exact Ornstein–Uhlenbeck MLE through its AR(1) representation $b = e^{-\theta\Delta t}$.
+* **GARCH(1,1) and GJR-GARCH(1,1).** The variance recursion is
+
+```math
+\sigma_t^2 = \omega + \big(\alpha + \gamma\,\mathbb{1}\{\varepsilon_{t-1} < 0\}\big)\varepsilon_{t-1}^2 + \beta\,\sigma_{t-1}^2 .
+```
+
+  The fit is a Gaussian QMLE in an unconstrained reparametrisation that guarantees positivity
+  and $\alpha + \gamma/2 + \beta < 1$. The optimiser is a multi-start Nelder–Mead with a polish.
+  Standard errors come from the numerical Hessian.
+* **Kalman filtering.**
+  * The filter uses the Joseph-form update and accumulates the exact prediction-error
+    log-likelihood.
+  * The Rauch–Tung–Striebel smoother is included.
+  * The latent-spread pairs model is
+    $y_t = \alpha + \beta_t x_t + s_t + e_t$, $\beta_t = \beta_{t-1} + u_t$,
+    $s_t = \phi s_{t-1} + \eta_t$. Its likelihood uses an allocation-free three-state filter at
+    about 52 million steps/s.
+
+### 3.11 Statistical arbitrage and performance statistics
+
+* **Vectorised backtester.** Weights chosen at the close of day t earn
+  $R_{t+1} = \sum_i w_{t,i} r_{t+1,i} - c\sum_i |w_{t,i} - w_{t-1,i}|$.
+* **Kalman pairs.** Entry, exit and stop bands are applied to the filtered spread z-score. The
+  position is dollar-hedged with β̂, scaled to unit gross exposure, and does not trade during
+  the calibration window.
+* **Avellaneda–Lee.** Eigenportfolios are taken from the trailing correlation matrix and scaled
+  by 1/σᵢ. A 60-day residual regression is followed by an AR(1)/OU fit, which rejects
+  κ < 252/30. The s-score is $s = (X_T - (m - \bar m))/\sigma_{eq}$. Positions open at ±1.25 and
+  close at −0.5 / +0.75, each factor-neutral.
+* **Probabilistic Sharpe Ratio** (Bailey & López de Prado 2012):
+
+```math
+\widehat{\text{PSR}}(SR^*) = \Phi\!\left(\frac{(\widehat{SR} - SR^*)\sqrt{n-1}}{\sqrt{1 - \hat\gamma_3\widehat{SR} + \frac{\hat\gamma_4 - 1}{4}\widehat{SR}^2}}\right).
+```
+
+* **Deflated Sharpe Ratio** (Bailey & López de Prado 2014). It is the PSR evaluated at the
+  expected maximum Sharpe of N unskilled trials,
+  $SR^* = \sqrt{V[\widehat{SR}]}\big((1-\gamma_E)\Phi^{-1}(1 - 1/N) + \gamma_E\Phi^{-1}(1 - 1/(Ne))\big)$,
+  where γ_E is the Euler–Mascheroni constant. The module also gives the Minimum Track Record
+  Length, and confidence intervals from the stationary bootstrap of Politis & Romano (1994).
+
+### 3.12 Portfolio risk
+
+* **Ledoit–Wolf shrinkage.** The estimator is $\hat\Sigma = \delta F + (1-\delta)S$, with the
+  analytic optimal intensity. The target F is either the scaled identity (2004) or the
+  constant-correlation matrix (2003).
+* **Marchenko–Pastur denoising.** Correlation eigenvalues below
+  $\lambda_+ = \sigma^2(1 + \sqrt{N/T})^2$ are replaced by their mean, which preserves the trace.
+  The result is renormalised to a unit diagonal.
+* **Allocation.**
+  * Global minimum variance, solved analytically.
+  * Long-only minimum variance by FISTA with exact simplex projection.
+  * Equal risk contribution, where $w_i(\Sigma w)_i = \sigma_p^2/N$, by cyclical coordinate
+    descent on Spinu's convex objective.
+  * Hierarchical Risk Parity (López de Prado 2016). Single-linkage clustering on the distance of
+    distances of $d_{ij} = \sqrt{(1-\rho_{ij})/2}$, quasi-diagonalisation, then recursive
+    bisection with inverse-variance clusters.
+* **VaR and expected shortfall.**
+  * Historical simulation.
+  * Gaussian.
+  * Cornish–Fisher, with ES obtained by integrating the CF quantile.
+  * Filtered historical simulation (Barone-Adesi et al. 1999), with GARCH or GJR refitted every
+    k days.
+  * Monte Carlo with Gaussian or multivariate Student-t paths, rescaled to match the covariance.
+* **Backtests.**
+  * Kupiec proportion of failures,
+    $LR_{POF} = -2\ln\big[(1-p)^{n-x}p^x\big] + 2\ln\big[(1-\hat p)^{n-x}\hat p^{\,x}\big]$.
+  * Christoffersen independence and conditional coverage likelihood-ratio tests.
+
+---
+
+## 4. Validation
+
+Every reference value below is pinned in `tests/`. A regression in any estimator fails the
+build.
+
+| Component | Check | Reference | Result |
+|---|---|---|---|
+| Matching engine | 20,000 random operations against a brute-force matcher | Identical trades and depth | Exact |
+| Hawkes EM, univariate | μ = 0.5, n = 0.5, β = 1.6, T = 30,000 s | Ground truth | μ̂ = 0.498, n̂ = 0.489, β̂ = 1.571 |
+| Hawkes EM, bivariate | Cross-exciting process | Ground truth | Every branching entry within 0.05 |
+| Hawkes stationarity | Empirical rates | (I − G)⁻¹μ | Within 5% |
+| Micro-price | Symmetry and ordering | Theory | Antisymmetric, monotone, inside the half-spread |
+| OFI | Hand-computed event sequence | Cont–Kukanov–Stoikov definition | Exact |
+| Backtester | PnL recomputed from fills: cash + position × mid − fees | Accounting identity | 1e-6; identical across repeated runs |
+| Almgren–Chriss | E and Var of the shortfall | 20,000-path Monte Carlo | 0.12% (mean) and 0.7% (sd) at λ = 10⁻⁶ |
+| Black–Scholes Greeks | Delta, gamma, volga | Central finite differences | 1e-8, 1e-6, 1e-4 |
+| Implied volatility | 1 day–10 years, K/F 0.3–3, σ 2%–400%, calls and puts | Round trip | < 1e-10 plus a conditioning term |
+| Heston COS | Fang–Oosterlee benchmark | Published value and independent quadrature | 5×10⁻¹⁰ |
+| Heston COS | 4 maturities × 7 strikes × call/put | Gil-Pelaez quadrature | < 1e-7 at N = 512 |
+| Heston | Vol of vol → 0 | Black–Scholes | 1e-5 |
+| Heston QE | Forward martingale; prices | COS | Within 3.5 s.e. |
+| Sobol′ | 1,023 polynomials; stratification of 2¹⁰ points in 256 dimensions | Primitivity over GF(2) | All pass |
+| American put | S = 36, K = 40 | Longstaff & Schwartz (2001), Table 1 | 4.4718 ± 0.0043 vs 4.472 |
+| SABR, SVI | Calibration on exact quotes | Known parameters | 1e-4 or better |
+| Dupire | w = aT + bT² | σ²_loc = a + 2bT | 1e-6 |
+| Rough Bergomi | E[S_T], E[V_T], skew exponent | Martingale, ξ₀, H − ½ | Within MC error; < 5%; −0.45 to −0.47 vs −0.43 |
+| ADF | Statistic, p-value, critical values | statsmodels `adfuller` | 1e-4, 1e-5, 1e-5 |
+| Engle–Granger | Statistic, critical values | statsmodels `coint` | 1e-4, 1e-5 |
+| Johansen | Eigenvalues, trace and max-eigen statistics | statsmodels `coint_johansen` | 1e-6, 1e-3 |
+| OLS HC0 / Newey–West | Standard errors | statsmodels | 2e-4 |
+| Variance ratio | VR, z, z* | arch `VarianceRatio` | 1e-4, 2e-3 |
+| GARCH(1,1) | α, β, log-likelihood | arch `arch_model` | ±1e-3, ±0.5 |
+| Ledoit–Wolf | Intensity and matrix | scikit-learn `LedoitWolf` | 1e-8 relative |
+| Ledoit–Wolf, constant correlation | Matrix | Wolf's `covCor.m` | 1e-8 relative |
+| HRP | Leaf order and weights | SciPy linkage + reference implementation | Exact order; 1e-6 |
+| ERC / long-only min-variance | Weights | SciPy L-BFGS-B / SLSQP | 2e-6 / 2e-5 |
+| Kupiec / Christoffersen | LR statistics, p-values | Closed form, SciPy χ² | 1e-10 / 1e-8 |
+| Stat-arb strategies | Independent random walks | No edge | Pass |
+
+---
+
+## 5. Performance
+
+Measured on a shared 4-vCPU cloud VM with GCC 13 `-O3`, single-threaded unless noted. Timings
+vary by roughly 10–20% between runs.
+
+| Operation | Latency / throughput | Source |
+|---|---|---|
+| Order book add / cancel / aggressive match | p50 143 / 251 / 169 ns, p99 411 / 631 / 583 ns | `bench_lob`, 3M operations, about 255k resting orders |
+| Order book throughput, untimed loop | 13.0 M operations/s | `bench_lob` |
+| SPSC ring, cross-thread | 55–110 M messages/s | `bench_lob` |
+| Market simulator | 4.9 M events/s (160,000× real time) | `bench_lob` |
+| Feed → strategy → gateway over two SPSC hops | tick-to-trade p50 ≈ 0.8 µs; strategy decision p50 48 ns | `qm_live_pipeline` |
+| Black–Scholes price / 8 Greeks / implied vol | 42 ns / 57 ns / 0.43 µs | `bench_pricing` |
+| Heston characteristic function | 94 ns | `bench_pricing` |
+| Heston COS, N = 256: one strike / 50 strikes | 34 µs / 87 µs | `bench_pricing` |
+| GBM Monte Carlo / Heston QE | 43 M paths/s / 27 M steps/s | `bench_pricing` |
+| Sobol′, 64 dimensions | 12 M points/s | `bench_pricing` |
+| GARCH(1,1) MLE with Hessian standard errors (n = 2,500) | 42 ms | `bench_risk` |
+| GARCH filter + log-likelihood | 130 M observations/s | `bench_risk` |
+| Latent-spread Kalman log-likelihood | 52 M steps/s | `bench_risk` |
+| HRP / ERC, N = 200 | 6.2 ms / 0.55 ms | `bench_risk` |
+| Monte Carlo VaR, 60 assets | 1.5 M paths/s | `bench_risk` |
+
+---
+
+## 6. Reproducing the results
+
+Requirements: CMake ≥ 3.20 and a C++20 compiler (GCC ≥ 12 or Clang ≥ 15). There are no other
 dependencies.
 
 ```bash
@@ -85,74 +970,178 @@ cmake --build build
 ./build/qm_tests
 ```
 
-The build options are `-DQM_NATIVE=ON` (`-march=native`), `-DQM_SANITIZE=ON` (ASan + UBSan),
-and `-DQM_BUILD_TESTS/APPS/BENCH=OFF` to skip targets. `./build/qm_tests <substring>` runs a
-subset of the tests.
+Build options:
 
-## Research applications
+* `-DQM_NATIVE=ON` adds `-march=native`.
+* `-DQM_SANITIZE=ON` builds with AddressSanitizer and UBSan.
+* `-DQM_BUILD_TESTS=OFF`, `-DQM_BUILD_APPS=OFF` and `-DQM_BUILD_BENCH=OFF` skip targets.
+* `./build/qm_tests <substring>` runs the matching test cases.
 
-| Binary | What it does |
-|---|---|
-| `qm_market_making [hours] [seed]` | Calibrates the micro-price, Λ(δ) and the alpha in-sample, then backtests five market makers out-of-sample, with robustness across seeds and latency sensitivity |
-| `qm_microstructure [hours] [seed]` | Stylized facts, Hawkes MLE with KS diagnostics, volatility signature plot vs TSRV, OFI price impact, Almgren–Chriss frontier |
-| `qm_pricing` | BS vs MC vs RQMC, Heston COS vs Fourier vs QE, variance-reduction league table, American options, Heston/SABR/SVI calibration, rough Bergomi smile, arbitrage checks |
-| `qm_statarb` | Cointegration testing, Kalman pairs trading, Avellaneda–Lee PCA stat-arb, PSR/DSR |
-| `qm_risk` | Covariance shrinkage and denoising, HRP vs ERC vs min-variance, GARCH VaR/ES with Kupiec/Christoffersen backtests |
-| `qm_live_pipeline [events]` | Three-thread feed → strategy → gateway pipeline over lock-free SPSC rings, with tick-to-trade latency distribution |
-| `bench_lob`, `bench_pricing`, `bench_risk` | Latency distributions and throughput |
+| Command | Reproduces | Runtime |
+|---|---|---|
+| `./build/qm_market_making 1 2024` | §2.1: calibration, single-session table, 8-session robustness, latency sweep | ~5 s |
+| `./build/qm_microstructure 4 11` | §2.2 and §2.3: stylized facts, Hawkes MLE, signature plot, OFI impact, Almgren–Chriss | ~1 s |
+| `./build/qm_pricing` | §2.4: Heston, variance reduction, American options, calibrations, rough Bergomi, arbitrage | ~6 s |
+| `./build/qm_statarb` | §2.5: cointegration, Kalman pairs, Avellaneda–Lee | ~5 s |
+| `./build/qm_risk` | §2.6: covariance estimation, allocation, VaR backtests, tail shape | ~4 s |
+| `./build/qm_live_pipeline 2000000` | Threaded feed → strategy → gateway latency | < 1 s |
+| `./build/bench_lob`, `./build/bench_pricing`, `./build/bench_risk` | §5 | ~2 s / ~5 s / ~10 s |
 
-## Performance
+The first argument of `qm_market_making` and `qm_microstructure` is the session length in
+hours, and the second is the seed.
 
-Measured on a shared 4-vCPU cloud VM with GCC 13 `-O3`, single thread unless noted.
+---
 
-| Operation | Speed |
-|---|---|
-| Order book add / cancel / match (p50) | 147 / 267 / 177 ns, at 10.5M ops/s throughput |
-| SPSC ring, cross-thread | 110M msgs/s |
-| Market simulator | 4.4M events/s |
-| Black–Scholes price / implied vol | 41 ns / 0.4 µs |
-| Heston COS, 256 terms (50-strike vector) | 34 µs (1.7 µs per strike) |
-| GBM Monte Carlo / Heston QE | 43M paths/s / 26M steps/s |
-| Feed → strategy → gateway, internal tick-to-trade (p50) | 783 ns (strategy decision 47 ns) |
-| GARCH(1,1) MLE fit / filter | ~60 ms / 109M obs/s |
+## 7. Testing and continuous integration
 
-## Layout
+* **Test suite.** The self-registering suite `qm_tests` has 101 test cases and about
+  1,083,000 checks, and runs in about 5 s in Release.
+* **Test types:**
+  * unit tests;
+  * randomized differential tests: the matching engine, bitset and hash map against
+    brute-force references;
+  * statistical tests: estimator recovery of known parameters, test size and power, KS
+    goodness of fit;
+  * pinned reference values from statsmodels, arch, scikit-learn and SciPy;
+  * property tests: put–call parity, martingale conditions, antisymmetry, monotonicity and the
+    accounting identities.
+* **CI.** `.github/workflows/ci.yml` builds and tests three configurations with `-Werror`:
+  GCC Release, Clang Release, and GCC with AddressSanitizer + UndefinedBehaviorSanitizer. The
+  non-sanitizer jobs also run each research application as a smoke test.
+
+---
+
+## 8. Repository layout
 
 ```
 include/qm/
-  core/      types, RNG (xoshiro256**), object pool, SPSC ring, latency histogram
-  math/      special functions, linear algebra, optimisers, Sobol'
-  stats/     descriptive & streaming statistics, time-series econometrics, GARCH, Kalman
-  lob/       L3 order book, hierarchical bitset, flat id map, depth snapshots
-  sim/       Hawkes processes, agent-based market simulator
-  signals/   micro-price, OFI, VPIN, realised measures, alpha features
-  strategy/  Avellaneda-Stoikov, GLFT, market makers, Almgren-Chriss
-  backtest/  event-driven latency-aware backtester
-  pricing/   Black-Scholes, Heston, Monte Carlo, American, SABR, rough Bergomi
-  vol/       SVI / SSVI / Dupire
-  statarb/   pairs trading, PCA stat-arb, backtesting
-  risk/      covariance estimation, portfolio construction, VaR/ES
-src/         implementations (compiled into libqmarket)
-tests/       self-registering unit tests (one runner, `qm_tests`)
-apps/        research applications
-bench/       micro-benchmarks
-docs/        design and research notes with full references
+  core/      types.hpp rng.hpp object_pool.hpp spsc_ring.hpp latency.hpp
+  math/      special.hpp linalg.hpp optimize.hpp sobol.hpp
+  stats/     descriptive.hpp regression.hpp unit_root.hpp mean_reversion.hpp garch.hpp
+             kalman.hpp performance.hpp
+  lob/       order_book.hpp hier_bitset.hpp flat_id_map.hpp snapshot.hpp
+  sim/       hawkes.hpp market_simulator.hpp
+  signals/   microprice.hpp order_flow.hpp realized.hpp alpha.hpp
+  strategy/  market_making.hpp makers.hpp almgren_chriss.hpp
+  backtest/  backtester.hpp
+  pricing/   black_scholes.hpp heston.hpp quadrature.hpp monte_carlo.hpp brownian_bridge.hpp
+             american.hpp sabr.hpp rough_bergomi.hpp
+  vol/       svi.hpp
+  statarb/   synthetic.hpp backtest.hpp strategies.hpp
+  risk/      covariance.hpp portfolio.hpp var.hpp
+  test/      qm_test.hpp
+src/         implementations, compiled into the static library libqmarket
+tests/       test_*.cpp, one runner (qm_tests)
+apps/        qm_market_making qm_microstructure qm_pricing qm_statarb qm_risk qm_live_pipeline
+bench/       bench_lob bench_pricing bench_risk
+docs/        MICROSTRUCTURE.md PRICING.md STATARB_RISK.md
 ```
 
-## Documentation
+Further reading:
 
-* [docs/MICROSTRUCTURE.md](docs/MICROSTRUCTURE.md): matching engine, Hawkes simulator, signals, market making, backtester, research results
-* [docs/PRICING.md](docs/PRICING.md): pricing models, numerical methods, validation tables
-* [docs/STATARB_RISK.md](docs/STATARB_RISK.md): econometrics, statistical arbitrage, portfolio risk
+* [docs/MICROSTRUCTURE.md](docs/MICROSTRUCTURE.md): matching engine internals, Hawkes
+  estimation, simulator design and the market-making study.
+* [docs/PRICING.md](docs/PRICING.md): numerical methods for pricing and volatility surfaces.
+* [docs/STATARB_RISK.md](docs/STATARB_RISK.md): econometrics, statistical arbitrage and
+  portfolio risk.
 
-## Design principles
+**Implementation notes.**
 
-* **Primary literature first.** Every model cites the paper it implements and is checked
-  against that paper's numbers or against an independent method.
-* **Deterministic research.** Every stochastic component is seeded, so results reproduce
-  bit for bit.
-* **The same code paths in research and production.** For example, `AlphaFeatures` is shared
-  between in-sample fitting and live quoting, and the matching engine used in benchmarks is the
-  one the backtester trades against.
-* **Hot paths allocate nothing.** The order book uses a fixed pool, intrusive lists and
-  open-addressing maps. Listeners are dispatched statically.
+* Prices and quantities are 64-bit integers (ticks and lots), so matching never compares
+  floating-point values.
+* The order book's hot path performs no allocation and no virtual dispatch.
+* All randomness flows through explicitly seeded generators.
+* Research and live code share the same feature computation, matching engine and strategy
+  classes.
+
+---
+
+## 9. Limitations and extensions
+
+* **One simulated venue.** The market-making results come from one simulated venue with a single
+  asset and a stationary parameterisation. Real markets have intraday seasonality, regime
+  changes, news and competing liquidity providers. A natural extension is a population of
+  competing market makers with heterogeneous latency, which would make the latency result in
+  §2.1 sharper.
+* **Simple latency model.** Latency is a fixed delay, with no jitter, exchange-side queueing or
+  matching-engine throttling. Queue position is exact, but the race to the queue is not modelled.
+* **Linear alpha.** The forecast is linear in three features and fit in-sample on a single
+  2-hour session. Richer models fall outside this study, such as deep OFI (Kolm, Turiel &
+  Westray 2023) or a state-dependent Hawkes process. So does an optimal-control formulation
+  that treats the signal as a state variable (Cartea, Donnelly & Jaimungal 2018).
+* **Synthetic data.** Stat-arb and risk studies use synthetic data with known ground truth, which
+  allows exact scoring of estimators. Applying them to market data needs a data adapter, which
+  is not part of the library.
+* **Sharpe ratios.** Market-making Sharpe ratios are reported per session and not annualised, for
+  the reasons in §2.1.
+
+---
+
+## 10. References
+
+**Market microstructure and order flow**
+* Bacry, E., Mastromatteo, I. & Muzy, J.-F. (2015). Hawkes processes in finance. *Market Microstructure and Liquidity* 1(1).
+* Barndorff-Nielsen, O. & Shephard, N. (2004). Power and bipower variation with stochastic volatility and jumps. *Journal of Financial Econometrics* 2(1).
+* Bouchaud, J.-P., Mézard, M. & Potters, M. (2002). Statistical properties of stock order books: empirical results and models. *Quantitative Finance* 2(4).
+* Brown, E., Barbieri, R., Ventura, V., Kass, R. & Frank, L. (2002). The time-rescaling theorem and its application to neural spike train data analysis. *Neural Computation* 14(2).
+* Cont, R., Kukanov, A. & Stoikov, S. (2014). The price impact of order book events. *Journal of Financial Econometrics* 12(1).
+* Easley, D., López de Prado, M. & O'Hara, M. (2012). Flow toxicity and liquidity in a high-frequency world. *Review of Financial Studies* 25(5).
+* Glosten, L. & Milgrom, P. (1985). Bid, ask and transaction prices in a specialist market with heterogeneously informed traders. *Journal of Financial Economics* 14(1).
+* Kyle, A. (1985). Continuous auctions and insider trading. *Econometrica* 53(6).
+* Large, J. (2007). Measuring the resiliency of an electronic limit order book. *Journal of Financial Markets* 10(1).
+* Lewis, E. & Mohler, G. (2011). A nonparametric EM algorithm for multiscale Hawkes processes. *Journal of Nonparametric Statistics*.
+* Ogata, Y. (1981). On Lewis' simulation method for point processes. *IEEE Transactions on Information Theory* 27(1).
+* Ozaki, T. (1979). Maximum likelihood estimation of Hawkes' self-exciting point processes. *Annals of the Institute of Statistical Mathematics* 31.
+* Roll, R. (1984). A simple implicit measure of the effective bid-ask spread in an efficient market. *Journal of Finance* 39(4).
+* Smith, E., Farmer, J. D., Gillemot, L. & Krishnamurthy, S. (2003). Statistical theory of the continuous double auction. *Quantitative Finance* 3(6).
+* Stoikov, S. (2018). The micro-price: a high-frequency estimator of future prices. *Quantitative Finance* 18(12).
+* Veen, A. & Schoenberg, F. (2008). Estimation of space-time branching process models in seismology using an EM-type algorithm. *JASA* 103(482).
+* Xu, K., Gould, M. & Howison, S. (2019). Multi-level order-flow imbalance in a limit order book. *Market Microstructure and Liquidity* 4.
+* Zhang, L., Mykland, P. & Aït-Sahalia, Y. (2005). A tale of two time scales. *JASA* 100(472).
+* Zovko, I. & Farmer, J. D. (2002). The power of patience: a behavioural regularity in limit-order placement. *Quantitative Finance* 2(5).
+
+**Market making and execution**
+* Almgren, R. & Chriss, N. (2000). Optimal execution of portfolio transactions. *Journal of Risk* 3(2).
+* Avellaneda, M. & Stoikov, S. (2008). High-frequency trading in a limit order book. *Quantitative Finance* 8(3).
+* Cartea, Á., Donnelly, R. & Jaimungal, S. (2018). Enhancing trading strategies with order book signals. *Applied Mathematical Finance* 25(1).
+* Guéant, O., Lehalle, C.-A. & Fernandez-Tapia, J. (2013). Dealing with the inventory risk: a solution to the market making problem. *Mathematics and Financial Economics* 7(4).
+* Kolm, P., Turiel, J. & Westray, N. (2023). Deep order flow imbalance: extracting alpha at multiple horizons from the limit order book. *Mathematical Finance* 33(4).
+
+**Derivatives and volatility**
+* Albrecher, H., Mayer, P., Schoutens, W. & Tistaert, J. (2007). The little Heston trap. *Wilmott Magazine*.
+* Andersen, L. (2008). Simple and efficient simulation of the Heston stochastic volatility model. *Journal of Computational Finance* 11(3).
+* Bayer, C., Friz, P. & Gatheral, J. (2016). Pricing under rough volatility. *Quantitative Finance* 16(6).
+* Bennedsen, M., Lunde, A. & Pakkanen, M. S. (2017). Hybrid scheme for Brownian semistationary processes. *Finance and Stochastics* 21(4).
+* Fang, F. & Oosterlee, C. W. (2008). A novel pricing method for European options based on Fourier-cosine series expansions. *SIAM Journal on Scientific Computing* 31(2).
+* Gatheral, J. (2006). *The Volatility Surface: A Practitioner's Guide*. Wiley.
+* Gatheral, J. & Jacquier, A. (2014). Arbitrage-free SVI volatility surfaces. *Quantitative Finance* 14(1).
+* Hagan, P., Kumar, D., Lesniewski, A. & Woodward, D. (2002). Managing smile risk. *Wilmott Magazine*.
+* Heston, S. (1993). A closed-form solution for options with stochastic volatility. *Review of Financial Studies* 6(2).
+* Joe, S. & Kuo, F. Y. (2008). Constructing Sobol sequences with better two-dimensional projections. *SIAM Journal on Scientific Computing* 30(5).
+* Kemna, A. & Vorst, A. (1990). A pricing method for options based on average asset values. *Journal of Banking & Finance* 14(1).
+* Leisen, D. & Reimer, M. (1996). Binomial models for option valuation: examining and improving convergence. *Applied Mathematical Finance* 3(4).
+* Longstaff, F. & Schwartz, E. (2001). Valuing American options by simulation: a simple least-squares approach. *Review of Financial Studies* 14(1).
+* Obloj, J. (2008). Fine-tune your smile: correction to Hagan et al. *Wilmott Magazine*.
+
+**Econometrics, statistical arbitrage and risk**
+* Avellaneda, M. & Lee, J.-H. (2010). Statistical arbitrage in the US equities market. *Quantitative Finance* 10(7).
+* Bailey, D. H. & López de Prado, M. (2012). The Sharpe ratio efficient frontier. *Journal of Risk* 15(2).
+* Bailey, D. H. & López de Prado, M. (2014). The deflated Sharpe ratio. *Journal of Portfolio Management* 40(5).
+* Barone-Adesi, G., Giannopoulos, K. & Vosper, L. (1999). VaR without correlations for portfolios of derivative securities. *Journal of Futures Markets* 19(5).
+* Christoffersen, P. (1998). Evaluating interval forecasts. *International Economic Review* 39(4).
+* Clegg, M. & Krauss, C. (2018). Pairs trading with partial cointegration. *Quantitative Finance* 18(1).
+* Engle, R. F. & Granger, C. W. J. (1987). Co-integration and error correction. *Econometrica* 55(2).
+* Glosten, L., Jagannathan, R. & Runkle, D. (1993). On the relation between the expected value and the volatility of the nominal excess return on stocks. *Journal of Finance* 48(5).
+* Johansen, S. (1991). Estimation and hypothesis testing of cointegration vectors in Gaussian vector autoregressive models. *Econometrica* 59(6).
+* Kupiec, P. (1995). Techniques for verifying the accuracy of risk measurement models. *Journal of Derivatives* 3(2).
+* Ledoit, O. & Wolf, M. (2003). Honey, I shrunk the sample covariance matrix. *Journal of Portfolio Management* 30(4).
+* Ledoit, O. & Wolf, M. (2004). A well-conditioned estimator for large-dimensional covariance matrices. *Journal of Multivariate Analysis* 88(2).
+* Lo, A. W. & MacKinlay, A. C. (1988). Stock market prices do not follow random walks. *Review of Financial Studies* 1(1).
+* López de Prado, M. (2016). Building diversified portfolios that outperform out of sample. *Journal of Portfolio Management* 42(4).
+* MacKinnon, J. G. (1994). Approximate asymptotic distribution functions for unit-root and cointegration tests. *Journal of Business & Economic Statistics* 12(2).
+* MacKinnon, J. G. (2010). Critical values for cointegration tests. Queen's Economics Department Working Paper 1227.
+* Newey, W. K. & West, K. D. (1987). A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix. *Econometrica* 55(3).
+* Politis, D. N. & Romano, J. P. (1994). The stationary bootstrap. *JASA* 89(428).
+* Spinu, F. (2013). An algorithm for computing risk parity weights. SSRN 2297383.
+
+Full per-module reference lists are in the three documents under `docs/`.

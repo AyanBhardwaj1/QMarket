@@ -163,8 +163,8 @@ The simulator runs at ~4.4M events/s, about 146,000× real time.
   σ comes from an EWMA of mid increments.
 * **Almgren & Chriss (2000)**: the optimal liquidation trajectory, its
   expected cost and variance, and the efficient frontier. A Monte-Carlo
-  shortfall simulator validates the closed forms, which agree within 0.1%
-  on the mean and 1% on the standard deviation.
+  shortfall simulator validates the closed forms, which agree within 0.12%
+  on the mean and 0.7% on the standard deviation.
 
 ## 5. Backtester (`include/qm/backtest/`)
 
