@@ -246,25 +246,10 @@ BacktestResult Backtester::finalize(const std::string& name) {
   r.pnl_per_hour = r.final_pnl / (cfg_.duration / 3600.0);
   r.fees = fees_ * scale;
 
-  if (pnl_.size() > 2) {
-    // Sharpe from 1-minute PnL increments (inventory PnL is autocorrelated at
-    // the 1s sampling scale, which would inflate a naive annualisation).
-    const std::size_t stride = std::max<std::size_t>(1, static_cast<std::size_t>(std::lround(60.0 / cfg_.sample_interval)));
-    std::vector<double> inc;
-    double step = static_cast<double>(stride) * cfg_.sample_interval;
-    for (std::size_t i = stride; i < pnl_.size(); i += stride) inc.push_back(pnl_[i] - pnl_[i - stride]);
-    if (inc.size() < 3) {  // short run: fall back to raw sampling
-      inc.clear();
-      step = cfg_.sample_interval;
-      for (std::size_t i = 1; i < pnl_.size(); ++i) inc.push_back(pnl_[i] - pnl_[i - 1]);
-    }
-    double m = 0, s2 = 0;
-    for (double v : inc) m += v;
-    m /= static_cast<double>(inc.size());
-    for (double v : inc) s2 += (v - m) * (v - m);
-    const double sd = std::sqrt(s2 / static_cast<double>(inc.size() - 1));
-    const double per_year = 252.0 * 6.5 * 3600.0 / step;
-    r.sharpe = sd > 0 ? m / sd * std::sqrt(per_year) : 0.0;
+  // No in-session Sharpe: one stationary session cannot support an annualised
+  // figure. Risk-adjusted performance is measured across independent sessions
+  // (see qm_market_making, which uses the Probabilistic Sharpe Ratio).
+  if (!pnl_.empty()) {
     double peak = pnl_[0];
     for (double v : pnl_) {
       peak = std::max(peak, v);

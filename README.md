@@ -28,13 +28,18 @@ events/s, roughly 146,000× real time.
 
 **A real research result.** On 8 independent out-of-sample sessions (`qm_market_making`):
 
-| Strategy | PnL/h ($) ± s.e. | 30s markout (ticks/lot) | Profitable sessions |
-|---|---|---|---|
-| Naive (join touch) | −16,483 ± 1,232 | −1.34 | 0/8 |
-| Avellaneda–Stoikov | +149 ± 40 | −0.14 | 7/8 |
-| GLFT (mid) | −13,078 ± 510 | −1.21 | 0/8 |
-| GLFT (Stoikov micro-price) | −6,654 ± 385 | −1.11 | 0/8 |
-| **GLFT (linear alpha)** | **+8,919 ± 1,375** | **+1.12** | **8/8** |
+| Strategy | PnL/h ($) ± s.e. | Sharpe per session | PSR | 30s markout (ticks/lot) | Profitable sessions |
+|---|---|---|---|---|---|
+| Naive (join touch) | −16,483 ± 1,232 | −4.73 | 0.00 | −1.34 | 0/8 |
+| Avellaneda–Stoikov | +149 ± 40 | 1.32 | 0.99 | −0.14 | 7/8 |
+| GLFT (mid) | −13,078 ± 510 | −9.07 | 0.00 | −1.21 | 0/8 |
+| GLFT (Stoikov micro-price) | −6,654 ± 385 | −6.11 | 0.01 | −1.11 | 0/8 |
+| **GLFT (linear alpha)** | **+8,919 ± 1,375** | **2.29** | **1.00** | **+1.12** | **8/8** |
+
+Sharpe is measured across independent one-hour sessions and is not annualised, because the
+simulator's hours are independent and stationary in a way real trading hours are not. PSR is
+the Probabilistic Sharpe Ratio (Bailey & López de Prado 2012): the probability that the true
+Sharpe is positive, given only 8 sessions.
 
 Closed-form market making assumes uninformed fills and loses to informed flow. Leaning quotes on
 a short-horizon alpha (micro-price, signed flow and depth imbalance, fit in-sample) turns adverse

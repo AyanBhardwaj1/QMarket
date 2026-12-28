@@ -131,7 +131,6 @@ struct BacktestResult {
   std::vector<FillRecord> fills;
   double final_pnl = 0.0;        // currency
   double pnl_per_hour = 0.0;
-  double sharpe = 0.0;           // annualised from 1-minute PnL increments (252 x 6.5h)
   double max_drawdown = 0.0;     // currency
   double fees = 0.0;             // currency, net (negative = rebates earned)
   std::size_t n_fills = 0, n_maker = 0, n_taker = 0;

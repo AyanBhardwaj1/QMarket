@@ -180,9 +180,18 @@ not approximated. The realism features are:
   corresponding report arrives;
 * a local pre-trade risk check, maker rebates and taker fees.
 
-The diagnostics are the PnL and inventory paths, Sharpe (from 1-minute
-increments), maximum drawdown, spread capture versus the pre-fill mid, and
-markouts at 0.1s, 1s, 5s and 30s (the adverse-selection curve).
+The diagnostics are the PnL and inventory paths, maximum drawdown, spread
+capture versus the pre-fill mid, and markouts at 0.1s, 1s, 5s and 30s (the
+adverse-selection curve).
+
+The backtester reports no Sharpe ratio for a single session. One hour gives
+only 60 one-minute PnL increments from one stationary market, and annualising
+them produces figures in the hundreds that mostly measure how steady the
+simulator is. Sharpe is instead measured across independent sessions (the
+mean over the standard deviation of session PnL), together with its
+Probabilistic Sharpe Ratio (Bailey & López de Prado 2012), which gives the
+probability that the true Sharpe is positive given the number of sessions
+and the skewness and kurtosis of their PnL.
 
 ## 6. Research result: adverse selection decides market-making PnL
 
@@ -190,13 +199,19 @@ markouts at 0.1s, 1s, 5s and 30s (the adverse-selection curve).
 independent out-of-sample sessions (1h each, 250 µs order latency, 5-lot
 quotes):
 
-| Strategy | PnL/h ($) ± s.e. | 30s markout (ticks/lot) | Edge vs mid | Profitable sessions |
-|---|---|---|---|---|
-| Naive (join touch) | −16,483 ± 1,232 | −1.339 | 0.588 | 0/8 |
-| Avellaneda–Stoikov | +149 ± 40 | −0.142 | 1.131 | 7/8 |
-| GLFT (mid) | −13,078 ± 510 | −1.208 | 0.606 | 0/8 |
-| GLFT (Stoikov micro-price) | −6,654 ± 385 | −1.109 | 0.743 | 0/8 |
-| **GLFT (linear alpha)** | **+8,919 ± 1,375** | **+1.116** | 0.535 | **8/8** |
+| Strategy | PnL/h ($) ± s.e. | Sharpe per session | PSR | 30s markout (ticks/lot) | Edge vs mid | Profitable sessions |
+|---|---|---|---|---|---|---|
+| Naive (join touch) | −16,483 ± 1,232 | −4.73 | 0.000 | −1.339 | 0.588 | 0/8 |
+| Avellaneda–Stoikov | +149 ± 40 | 1.32 | 0.989 | −0.142 | 1.131 | 7/8 |
+| GLFT (mid) | −13,078 ± 510 | −9.07 | 0.000 | −1.208 | 0.606 | 0/8 |
+| GLFT (Stoikov micro-price) | −6,654 ± 385 | −6.11 | 0.011 | −1.109 | 0.743 | 0/8 |
+| **GLFT (linear alpha)** | **+8,919 ± 1,375** | **2.29** | **1.000** | **+1.116** | 0.535 | **8/8** |
+
+Sharpe per session is the mean over the standard deviation of the 8 session
+PnLs, not annualised. Annualising would multiply it by √1638 ≈ 40.5, which
+assumes every trading hour is an independent draw from one stationary market.
+The simulator satisfies that assumption and a real market does not, so the
+annual figure would overstate real-world performance and is not reported.
 
 The findings, in order:
 
@@ -220,6 +235,7 @@ The findings, in order:
 
 * Almgren, R. & Chriss, N. (2000). Optimal execution of portfolio transactions. *Journal of Risk*.
 * Avellaneda, M. & Stoikov, S. (2008). High-frequency trading in a limit order book. *Quantitative Finance*.
+* Bailey, D. & López de Prado, M. (2012). The Sharpe ratio efficient frontier. *Journal of Risk*.
 * Bacry, E., Mastromatteo, I. & Muzy, J.-F. (2015). Hawkes processes in finance. *Market Microstructure and Liquidity*.
 * Barndorff-Nielsen, O. & Shephard, N. (2004). Power and bipower variation with stochastic volatility and jumps. *J. Financial Econometrics*.
 * Bouchaud, J.-P., Mézard, M. & Potters, M. (2002). Statistical properties of stock order books. *Quantitative Finance*.

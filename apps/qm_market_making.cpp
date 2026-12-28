@@ -4,9 +4,11 @@
 //      estimator) and the fill-intensity curve Lambda(delta) = A e^{-k delta}.
 //   2. Out-of-sample session (different seed): event-driven, latency-aware
 //      backtests of Naive / Avellaneda-Stoikov / GLFT market makers with
-//      several fair-value models. Reports PnL, Sharpe, drawdown, spread
-//      capture and the adverse-selection (markout) curve.
-//   3. Latency sensitivity of the best strategy.
+//      several fair-value models. Reports PnL, drawdown, spread capture and
+//      the adverse-selection (markout) curve.
+//   3. Robustness across independent out-of-sample sessions, including the
+//      Sharpe ratio of session PnL and its Probabilistic Sharpe Ratio.
+//   4. Latency sensitivity of the best strategy.
 //
 // Usage: qm_market_making [hours=1] [seed=2024]
 
@@ -21,6 +23,8 @@
 #include "qm/core/latency.hpp"
 #include "qm/signals/alpha.hpp"
 #include "qm/signals/microprice.hpp"
+#include "qm/stats/descriptive.hpp"
+#include "qm/stats/performance.hpp"
 #include "qm/strategy/makers.hpp"
 
 using namespace qm;
@@ -109,14 +113,14 @@ backtest::BacktestResult run(backtest::Strategy& s, std::uint64_t seed, double h
 }
 
 void print_header() {
-  std::printf("%-28s %10s %7s %8s %6s %7s %6s | %6s %6s %6s %6s | %5s %5s\n", "strategy", "PnL($)", "Sharpe",
-              "MaxDD", "fills", "volume", "edge", "mk.1s", "mk1s", "mk5s", "mk30s", "|inv|", "O/T");
-  std::printf("%s\n", std::string(130, '-').c_str());
+  std::printf("%-28s %10s %8s %6s %7s %6s | %6s %6s %6s %6s | %5s %5s\n", "strategy", "PnL($)", "MaxDD",
+              "fills", "volume", "edge", "mk.1s", "mk1s", "mk5s", "mk30s", "|inv|", "O/T");
+  std::printf("%s\n", std::string(122, '-').c_str());
 }
 
 void print_row(const backtest::BacktestResult& r) {
-  std::printf("%-28s %10.0f %7.2f %8.0f %6zu %7lld %6.3f | %6.3f %6.3f %6.3f %6.3f | %5.1f %5.2f\n",
-              r.strategy.c_str(), r.final_pnl, r.sharpe, r.max_drawdown, r.n_fills,
+  std::printf("%-28s %10.0f %8.0f %6zu %7lld %6.3f | %6.3f %6.3f %6.3f %6.3f | %5.1f %5.2f\n",
+              r.strategy.c_str(), r.final_pnl, r.max_drawdown, r.n_fills,
               static_cast<long long>(r.volume), r.spread_capture, r.markouts[0], r.markouts[1], r.markouts[2],
               r.markouts[3], r.mean_abs_inventory, r.order_to_trade);
 }
@@ -198,8 +202,29 @@ int main(int argc, char** argv) {
     for (double x : v) s2 += (x - m) * (x - m);
     return std::make_pair(m, std::sqrt(s2 / static_cast<double>(v.size() - 1) / static_cast<double>(v.size())));
   };
+  // Sharpe is measured on the PnL of independent sessions: SR = mean / sd of
+  // session PnL, i.e. a Sharpe ratio per session. It is deliberately not
+  // annualised: multiplying by sqrt(sessions per year) assumes every trading
+  // hour is an independent draw from one stationary market, which holds in
+  // this simulator (no regime shifts, no competing liquidity providers) but
+  // not in a real one, so the annual figure would mostly measure the model.
+  // PSR (Bailey & Lopez de Prado 2012) is P[true per-session SR > 0] given
+  // only kSeeds sessions and their skewness and kurtosis.
+  const double sessions_per_year = 252.0 * 6.5 / hours;
+  auto sharpe_cols = [&](const std::vector<double>& pnl) {
+    const double sd = stats::stddev(pnl);
+    const double sr = sd > 0 ? stats::mean(pnl) / sd : 0.0;
+    const double psr = stats::probabilistic_sharpe(pnl, 0.0);
+    char buf[48];
+    if (std::isfinite(psr))
+      std::snprintf(buf, sizeof buf, "%7.2f %6.3f", sr, psr);
+    else
+      std::snprintf(buf, sizeof buf, "%7.2f %6s", sr, "n/a");
+    return std::string(buf);
+  };
   std::printf("=== 3. Robustness: %d independent out-of-sample sessions of %.1fh ===\n", kSeeds, hours);
-  std::printf("%-28s %18s %16s %14s %10s\n", "strategy", "PnL/h ($) +- se", "mk30s +- se", "edge +- se", "win rate");
+  std::printf("%-28s %19s %7s %6s %16s %14s %9s\n", "strategy", "PnL/h ($) +- se", "SR/sess", "PSR",
+              "mk30s +- se", "edge +- se", "win rate");
   auto robust = [&](const std::string& label, auto make) {
     std::vector<double> pnl, mk, edge;
     int wins = 0;
@@ -214,8 +239,8 @@ int main(int argc, char** argv) {
     const auto [pm, ps] = mean_se(pnl);
     const auto [mm, ms] = mean_se(mk);
     const auto [em, es] = mean_se(edge);
-    std::printf("%-28s %9.0f +- %-6.0f %7.3f +- %-6.3f %6.3f +- %-5.3f %7d/%d\n", label.c_str(), pm, ps, mm, ms, em, es,
-                wins, kSeeds);
+    std::printf("%-28s %9.0f +- %-6.0f %s %7.3f +- %-6.3f %6.3f +- %-5.3f %6d/%d\n", label.c_str(), pm, ps,
+                sharpe_cols(pnl).c_str(), mm, ms, em, es, wins, kSeeds);
   };
   robust("Naive (join touch)", [&] { return std::make_unique<strategy::NaiveMaker>(kSize, kMaxInv); });
   robust("Avellaneda-Stoikov", [&] { return std::make_unique<strategy::AvellanedaStoikovMaker>(ap); });
@@ -224,9 +249,14 @@ int main(int argc, char** argv) {
          [&] { return std::make_unique<strategy::GlftMaker>(glft_params(strategy::FairValue::Microprice)); });
   robust("GLFT (linear alpha)",
          [&] { return std::make_unique<strategy::GlftMaker>(glft_params(strategy::FairValue::Alpha)); });
+  std::printf("SR/sess = mean / sd of session PnL (not annualised); PSR = P[true SR > 0] given %d sessions.\n"
+              "Annualising would multiply SR/sess by sqrt(%.0f) = %.1f, assuming independent hours of one stationary\n"
+              "market; that holds in the simulator but not in a real market, so no annual Sharpe is reported.\n",
+              kSeeds, sessions_per_year, std::sqrt(sessions_per_year));
 
   std::printf("\n=== 4. Latency sensitivity: GLFT (linear alpha), %d sessions each ===\n", kSeeds);
-  std::printf("%12s %18s %16s %8s\n", "latency", "PnL/h ($) +- se", "mk30s +- se", "fills");
+  std::printf("%12s %19s %7s %6s %16s %8s\n", "latency", "PnL/h ($) +- se", "SR/sess", "PSR", "mk30s +- se",
+              "fills");
   for (double lat : {10e-6, 100e-6, 1e-3, 10e-3, 50e-3, 200e-3}) {
     std::vector<double> pnl, mk;
     double fills = 0;
@@ -239,7 +269,8 @@ int main(int argc, char** argv) {
     }
     const auto [pm, ps] = mean_se(pnl);
     const auto [mm, ms] = mean_se(mk);
-    std::printf("%10.0fus %9.0f +- %-6.0f %7.3f +- %-6.3f %8.0f\n", lat * 1e6, pm, ps, mm, ms, fills);
+    std::printf("%10.0fus %9.0f +- %-6.0f %s %7.3f +- %-6.3f %8.0f\n", lat * 1e6, pm, ps, sharpe_cols(pnl).c_str(),
+                mm, ms, fills);
   }
   std::printf("\nTotal wall time %.2fs\n", sw.elapsed_s());
   return 0;
