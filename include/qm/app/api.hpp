@@ -16,6 +16,8 @@ class ArenaManager;  // qm/app/arena.hpp
 void register_workspace_routes(net::Router& router, Workspace& ws);
 /// /api/risk, /api/optimize, /api/plan, /api/pairs/scan, /api/pairs/backtest
 void register_analytics_routes(net::Router& router, Workspace& ws);
+/// /api/regimes
+void register_regime_routes(net::Router& router, Workspace& ws);
 /// /api/options/price, /api/options/implied_vol, /api/options/strategy, /api/options/smile
 void register_options_routes(net::Router& router);
 /// /api/execution/plan

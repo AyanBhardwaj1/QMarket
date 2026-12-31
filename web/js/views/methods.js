@@ -35,6 +35,24 @@ const GROUPS = [
         formula: 'LR_uc = −2 ln[(1−p)^(T−x) pˣ] + 2 ln[(1−x/T)^(T−x) (x/T)ˣ]  ~ χ²(1)',
         refs: ['Kupiec, P. (1995). Techniques for verifying the accuracy of risk measurement models. Journal of Derivatives 3(2).', 'Christoffersen, P. (1998). Evaluating interval forecasts. International Economic Review 39(4).'],
       },
+      {
+        id: 'hmm', name: 'Market regimes (Gaussian hidden Markov model)', used: [['Market regimes', '#/regimes']],
+        what: 'Daily returns are modelled as coming from one of a few regimes, each a bell curve with its own average and volatility. The regime itself is never observed: it follows a Markov chain that stays put or switches each day with fixed odds. The odds, averages and volatilities are fitted by maximum likelihood with the Baum–Welch algorithm (expectation–maximisation), run from several starting points because it can stop at a local optimum. Regimes are ordered by volatility, calmest first, and a regime\'s typical spell is 1 / (1 − p) days for a chance p of staying each day. Tomorrow\'s VaR comes from the mix of regime bell curves weighted by tomorrow\'s regime probabilities.',
+        formula: 'rₜ | Sₜ = i ~ N(μᵢ, σᵢ²),   P(Sₜ₊₁ = j | Sₜ = i) = aᵢⱼ,   E[spell in i] = 1 / (1 − aᵢᵢ)',
+        refs: ['Hamilton, J. D. (1989). A new approach to the economic analysis of nonstationary time series and the business cycle. Econometrica 57(2).', 'Baum, L. E., Petrie, T., Soules, G. and Weiss, N. (1970). A maximization technique occurring in the statistical analysis of probabilistic functions of Markov chains. Annals of Mathematical Statistics 41(1).', 'Rabiner, L. R. (1989). A tutorial on hidden Markov models and selected applications in speech recognition. Proceedings of the IEEE 77(2).'],
+      },
+      {
+        id: 'viterbi', name: 'Regime path and probabilities (Viterbi, filtering and smoothing)', used: [['Market regimes', '#/regimes']],
+        what: 'Three different questions get three different answers. The filtered probability uses only the returns up to a day, so it is what could have been known then; today\'s regime and tomorrow\'s forecast use it. The smoothed probability also uses every later day, and the Viterbi path is the single most likely sequence of regimes over the whole history. The last two are clearer in hindsight but would not have been available on the day.',
+        formula: 'filtered P(Sₜ | r₁…rₜ),   smoothed P(Sₜ | r₁…r_T),   Viterbi argmax over paths P(S₁…S_T | r₁…r_T)',
+        refs: ['Viterbi, A. J. (1967). Error bounds for convolutional codes and an asymptotically optimum decoding algorithm. IEEE Transactions on Information Theory 13(2).', 'Forney, G. D. (1973). The Viterbi algorithm. Proceedings of the IEEE 61(3).', 'Zucchini, W., MacDonald, I. L. and Langrock, R. (2016). Hidden Markov Models for Time Series: An Introduction Using R, 2nd ed. CRC Press.'],
+      },
+      {
+        id: 'bic', name: 'Choosing the number of regimes (BIC)', used: [['Market regimes', '#/regimes']],
+        what: 'More regimes always fit the past better, so the fit is charged for its parameters: K regimes need K² + 2K − 1 of them. The Bayesian information criterion picks the model with the lowest score. A spare regime often ends up describing single large moves that are over in a day or two (the fat tails of daily returns) rather than a lasting state, so by default only models whose regimes are more likely to continue than to end each day are considered.',
+        formula: 'BIC = −2 ln L + k ln n,   k = K² + 2K − 1',
+        refs: ['Schwarz, G. (1978). Estimating the dimension of a model. Annals of Statistics 6(2).', 'Bulla, J. and Bulla, I. (2006). Stylized facts of financial time series and hidden semi-Markov models. Computational Statistics & Data Analysis 51(4).'],
+      },
     ],
   },
   {

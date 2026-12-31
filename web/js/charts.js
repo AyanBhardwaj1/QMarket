@@ -165,7 +165,12 @@ function decimate(xs, ys, px, x0, x1) {
  * opts: {
  *   xType: 'date' | 'number', x: shared x array,
  *   series: [{ name, x, y, cls, dash, thin, area, step, hidden, fmt, noTip }],
- *   bands: [{ name, x, lo, hi, cls, opacity, fmt }],
+ *   bands: [{ name, x, lo, hi, cls, opacity, fmt, values }],
+ *     values: optional, what the band stands for at each x (a share in a stacked area, say); the tooltip
+ *     and the data table then show it instead of "lo to hi".
+ *   regions: [{ x0, x1, name, cls, opacity }]: shaded vertical spans behind the data (regimes, say), with
+ *     regionLabel naming them in the tooltip and the data table, regionLegend: [{ name, cls }] to fix the
+ *     order of their legend keys (default: each name once, in order of appearance) and regionOpacity (0.16).
  *   points: [{ name, cls, shape: 'circle'|'up'|'down', r, data: [{x, y, tip}] }],
  *   hlines: [{ y, label, solid }], vlines: [{ x, label, solid, cls }],
  *   yFormat, xFormat, tipX, height, yMin, yMax, includeZero, zeroLine, shadeSign,
@@ -197,7 +202,15 @@ export function lineChart(container, opts) {
       return { ...b, xs: xr.map((v) => toX(v, mode)) };
     });
     const points = (O.points || []).map((p) => ({ ...p, data: (p.data || []).map((d) => ({ ...d, xv: toX(d.x, mode) })) }));
-    return { mode, series, bands, points };
+    const regions = (O.regions || []).map((r) => ({ ...r, a: toX(r.x0, mode), b: toX(r.x1, mode) })).filter((r) => finite(r.a) && finite(r.b) && r.b >= r.a);
+    return { mode, series, bands, points, regions };
+  }
+
+  /** The region containing x; at a boundary shared by two regions, the later one. */
+  function regionAt(N, x) {
+    let found = null;
+    for (const r of N.regions) if (r.a <= x && x <= r.b) found = r;
+    return found;
   }
 
   function buildLegend(N) {
@@ -206,6 +219,8 @@ export function lineChart(container, opts) {
     for (const s of N.series) if (s.name && !s.noLegend) items.push({ kind: 'line', s });
     for (const b of N.bands) if (b.name && !b.noLegend) items.push({ kind: 'band', b });
     for (const p of N.points) if (p.name && !p.noLegend) items.push({ kind: 'point', p });
+    const regionKeys = O.regionLegend || N.regions.filter((r, i) => r.name && N.regions.findIndex((q) => q.name === r.name) === i);
+    for (const r of regionKeys) if (r.name) items.push({ kind: 'region', r });
     const show = O.legend !== undefined ? O.legend : items.length >= 2;
     legendEl.hidden = !show;
     if (!show) return;
@@ -224,6 +239,8 @@ export function lineChart(container, opts) {
         legendEl.appendChild(b);
       } else if (it.kind === 'band') {
         legendEl.appendChild(h('span', { class: 'legend-item static' }, keyFor('band', it.b.cls || 'c-s1'), it.b.name));
+      } else if (it.kind === 'region') {
+        legendEl.appendChild(h('span', { class: 'legend-item static' }, keyFor('band', it.r.cls || 'c-s1'), it.r.name));
       } else {
         legendEl.appendChild(h('span', { class: 'legend-item static' }, keyFor(it.p.shape === 'up' || it.p.shape === 'down' ? `tri-${it.p.shape}` : 'point', it.p.cls || 'c-own'), it.p.name));
       }
@@ -246,6 +263,7 @@ export function lineChart(container, opts) {
     const cols = [h('th', { scope: 'col', text: O.xLabel || (N.mode === 'date' ? 'Date' : 'x') })];
     for (const s of N.series) if (s.name) cols.push(h('th', { scope: 'col', class: 'num', text: s.name }));
     for (const b of N.bands) if (b.name) cols.push(h('th', { scope: 'col', class: 'num', text: b.name }));
+    if (N.regions.length) cols.push(h('th', { scope: 'col', text: O.regionLabel || 'Region' }));
     const rows = idxs.map((i) => {
       const xv = base.xs[i];
       const tds = [h('td', { class: 'nowrap', text: xf(xv) })];
@@ -259,8 +277,9 @@ export function lineChart(container, opts) {
         if (!b.name) continue;
         const j = bisect(b.xs, xv);
         const f = b.fmt || O.yFormat || ((v) => F.num(v));
-        tds.push(h('td', { class: 'num', text: j >= 0 ? `${f(b.lo[j])} to ${f(b.hi[j])}` : F.NA }));
+        tds.push(h('td', { class: 'num', text: j < 0 ? F.NA : b.values ? (finite(b.values[j]) ? f(b.values[j]) : F.NA) : `${f(b.lo[j])} to ${f(b.hi[j])}` }));
       }
+      if (N.regions.length) { const rg = regionAt(N, xv); tds.push(h('td', { text: rg && rg.name ? rg.name : F.NA })); }
       return h('tr', null, tds);
     });
     tableEl.appendChild(h('details', { class: 'chart-table' },
@@ -350,6 +369,15 @@ export function lineChart(container, opts) {
     g.appendChild(grid);
 
     const plot = svg('g', { 'clip-path': `url(#${clipId})` });
+    // Regions, behind everything else
+    for (const r of N.regions) {
+      const a = Math.max(r.a, x0), b = Math.min(r.b, x1);
+      if (b < a) continue;
+      plot.appendChild(svg('rect', {
+        class: `band ${r.cls || 'c-s1'}`, x: sx(a).toFixed(1), y: mt, width: Math.max(1, sx(b) - sx(a)).toFixed(1), height: ph,
+        'fill-opacity': r.opacity ?? O.regionOpacity ?? 0.16,
+      }));
+    }
     // Bands
     for (const b of N.bands) {
       let d = '';
@@ -490,8 +518,11 @@ export function lineChart(container, opts) {
         const j = bisect(b.xs, snapX);
         if (j < 0) continue;
         const f = b.fmt || yFmt;
-        tip.appendChild(h('div', { class: 'tip-row' }, h('span', { class: 'tip-key' }, keyFor('band', b.cls || 'c-s1'), b.name), h('b', { text: `${f(b.lo[j])} to ${f(b.hi[j])}` })));
+        const text = b.values ? (finite(b.values[j]) ? f(b.values[j]) : F.NA) : `${f(b.lo[j])} to ${f(b.hi[j])}`;
+        tip.appendChild(h('div', { class: 'tip-row' }, h('span', { class: 'tip-key' }, keyFor('band', b.cls || 'c-s1'), b.name), h('b', { text })));
       }
+      const rg = N.regions.length ? regionAt(N, snapX) : null;
+      if (rg && rg.name) tip.appendChild(h('div', { class: 'tip-row' }, h('span', { class: 'tip-key' }, keyFor('band', rg.cls || 'c-s1'), O.regionLabel || 'Region'), h('b', { text: rg.name })));
       if (O.tipExtra) { const extra = O.tipExtra(snapX, idx); if (extra) tip.appendChild(extra); }
       placeTip(tip, plotEl, X, py ?? (mt + ph / 3), ml + pw);
     }

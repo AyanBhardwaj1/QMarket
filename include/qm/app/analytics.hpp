@@ -1,6 +1,6 @@
 #pragma once
 // Analytics services behind /api/risk, /api/optimize, /api/plan,
-// /api/pairs/scan and /api/pairs/backtest. Each takes the parsed request body
+// /api/pairs/scan, /api/pairs/backtest and /api/regimes. Each takes the parsed request body
 // and returns the response body specified in docs/DESK_API.md; invalid input
 // raises net::ApiError naming the field. The functions are reentrant and only
 // read the Workspace, so any number may run concurrently.
@@ -26,5 +26,9 @@ net::Json pairs_scan_report(const net::Json& req, const Workspace& ws);
 
 /// POST /api/pairs/backtest: walk-forward Kalman latent-spread backtest of one pair.
 net::Json pairs_backtest_report(const net::Json& req, const Workspace& ws);
+
+/// POST /api/regimes: Gaussian hidden Markov model of a portfolio's or a
+/// symbol's daily returns, with the number of regimes chosen by BIC.
+net::Json regimes_report(const net::Json& req, const Workspace& ws);
 
 }  // namespace qm::app

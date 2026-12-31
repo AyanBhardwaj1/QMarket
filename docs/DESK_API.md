@@ -328,6 +328,84 @@ Response:
   Gaussian random walk, is used, so the result does not depend on the order of `a` and `b`.
 * Statistics cover the trading period after `calibration_days` only.
 
+## Market regimes
+
+### `POST /api/regimes`
+Request:
+```json
+{"portfolio": "<id>" /* or dataset + holdings|weights, or dataset + symbol */, "lookback_days": 0,
+ "max_states": 3, "states": null, "persistent_only": true, "n_starts": 8, "seed": 1}
+```
+* The subject is a portfolio, selected as in every analytics request, or one symbol:
+  `"dataset": "<id>", "symbol": "TECH-1"`. Giving `symbol` with `portfolio`, `holdings` or
+  `weights` is a 422.
+* `lookback_days`: 0 (the default) means the full history; otherwise at least 250. A window
+  longer than the data uses all of it, with a note. At least 251 prices are needed.
+* `max_states`: 1 to 3. Models with 1 to `max_states` regimes are fitted and the number of regimes
+  is chosen by BIC. `states` (1 to `max_states`) fixes it instead; the BIC choice is still reported.
+* `persistent_only`: when true, BIC chooses only among models in which every state's probability
+  of lasting another day, a_ii, is at least ½ (an expected spell of two days or more). Without
+  the rule a spare state often picks up isolated large moves (the fat tails of daily returns)
+  rather than a regime. The one-regime model always qualifies.
+* `n_starts` (1 to 32) and `seed` (0 to 2⁵³ − 1) control the EM starting values. The same
+  request always gives the same response.
+
+Response:
+```json
+{"as_of": "2025-08-29", "subject": {"kind": "portfolio|symbol", "name", "symbol": null, "dataset": "demo"},
+ "value": 101882.29, "start": "2016-01-05", "n_obs": 2519, "seed": 1, "n_starts": 8,
+ "selected_states": 2, "bic_states": 2, "persistent_only": true,
+ "models": [{"states", "n_params", "loglik", "aic", "bic", "converged", "iterations", "persistent",
+             "min_expected_duration_days"}],
+ "states": [{"index": 0, "label": "calm|normal|turbulent|single", "mean_ann", "vol_ann", "mean_daily",
+             "vol_daily", "expected_duration_days", "stationary_prob", "share_of_time", "days", "spells",
+             "avg_spell_days", "var_99_1d"}],
+ "transition": [[0.955, 0.045], [0.168, 0.832]],
+ "current": {"date", "state", "label", "probability", "filtered": [], "since", "spell_days",
+             "predicted_next": [], "prob_stay", "var_99_next_day", "var_99_next_day_value"},
+ "probabilities": {"dates": [], "smoothed": [[], []], "stride": 1},
+ "viterbi": [{"start", "end", "state", "days"}],
+ "price": {"dates": [], "values": [], "kind": "value|growth|price"},
+ "notes": ["..."]}
+```
+* The model is a Gaussian hidden Markov model of daily log returns (Hamilton 1989), fitted by
+  Baum–Welch EM (scaled forward–backward, Rabiner 1989) from `n_starts` starting values:
+  quantile-based ones and seeded random ones. Every start gets 30 EM iterations; the three best
+  run on to convergence. Each state's variance is kept at or above 1% of the sample variance.
+* States are ordered by volatility, calmest first, and labelled `calm` / `turbulent` (two
+  states), `calm` / `normal` / `turbulent` (three) or `single` (one).
+* `models[].n_params` is K² + 2K − 1 (initial distribution, transitions, means and variances);
+  `bic` = −2 loglik + n_params · ln n_obs and `aic` = −2 loglik + 2 n_params.
+  `persistent` is true when every state has a_ii ≥ ½, and `min_expected_duration_days` is the
+  expected spell of the least persistent state (null for one state, which is never left).
+* `mean_ann` is the state's mean daily log return × 252 and `vol_ann` its daily standard deviation
+  × √252. `expected_duration_days` is 1 / (1 − a_ii), null for a state that is never left.
+  `stationary_prob` is the long-run share of time implied by `transition` (rows are "from",
+  columns "to"); `share_of_time`, `days` and `spells` count the Viterbi path, and
+  `avg_spell_days` is the mean length of its completed spells (the ongoing one counts only when
+  there is no other). `var_99_1d` is the one-day 99% VaR within the state, as a positive loss
+  fraction: −expm1(μ + σ Φ⁻¹(0.01)).
+* `current` uses only data up to `as_of`: `filtered` is P(state | returns so far), `state` its most
+  likely value with `probability`, and `since` the first day of the current spell (the last
+  Viterbi segment when it agrees, else the run of days with the same filtered argmax);
+  `spell_days` counts that day and today. `predicted_next` is tomorrow's state distribution,
+  `prob_stay` its entry for today's state. `var_99_next_day` is the 99% VaR of tomorrow's Gaussian
+  mixture, as a positive loss fraction (Brent root of the mixture CDF); `var_99_next_day_value` is
+  null when the request has no value.
+* `probabilities.smoothed[i][t]` is P(state i on `dates[t]` | the whole window), rounded to four
+  decimals, one array per state. Windows over 2,600 returns are strided (`stride` > 1) and the
+  last date is always kept. `viterbi` is the single most likely state path, as consecutive
+  segments that cover every return date. Both use later data and so are a historical
+  reading, not what was knowable on the day.
+* `price` is the symbol's price, or for a portfolio its value held at today's weights (starting
+  at today's value, as the `equity` series of `/api/risk`; growth of 1 for a weights selection),
+  over the prices of the window and downsampled to at most 1,000 points.
+* The notes state the BIC choice in words (and why a model was set aside under
+  `persistent_only`), the current regime since when and how long its spells last, tomorrow's
+  probabilities and VaR, the volatility ratio of the turbulent and calm states, and a warning for
+  any model whose EM run stopped at its iteration limit.
+* On the demo data the full history takes about 0.1 s and a three-year window about 0.04 s.
+
 ## Execution
 
 ### `POST /api/execution/plan`

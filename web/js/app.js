@@ -11,6 +11,7 @@ const ROUTES = {
   '': { title: 'Overview', load: () => import('./views/overview.js') },
   data: { title: 'Data and portfolios', load: () => import('./views/data.js') },
   risk: { title: 'Portfolio risk', load: () => import('./views/risk.js') },
+  regimes: { title: 'Market regimes', load: () => import('./views/regimes.js') },
   optimize: { title: 'Optimiser', load: () => import('./views/optimize.js') },
   plan: { title: 'Goal planner', load: () => import('./views/plan.js') },
   options: { title: 'Options lab', load: () => import('./views/options.js') },
