@@ -1,10 +1,14 @@
-// /api/datasets* and /api/portfolios*: thin HTTP adapters over Workspace.
+// /api/datasets* and /api/portfolios*: thin HTTP adapters over Workspace. The
+// ledger sub-resources (/api/portfolios/:id/transactions*, .../ledger/*) are
+// in ledger_routes.cpp.
 
 #include <set>
 #include <string>
+#include <utility>
 
 #include "qm/app/api.hpp"
 #include "qm/app/csv_import.hpp"
+#include "qm/app/ledger.hpp"
 #include "qm/app/selection.hpp"
 #include "qm/app/service_util.hpp"
 #include "qm/app/workspace.hpp"
@@ -101,17 +105,31 @@ HttpResponse import_dataset(const HttpRequest& req, Workspace& ws) {
   return HttpResponse::json(out, 201);
 }
 
-/// The body of POST /api/portfolios and PUT /api/portfolios/:id.
-Portfolio portfolio_from_request(const HttpRequest& req, const Workspace& ws) {
+struct PortfolioRequest {
+  Portfolio portfolio;
+  PortfolioEdit edit;
+};
+
+/// The body of POST /api/portfolios and PUT /api/portfolios/:id. A ledger
+/// portfolio sends "transactions" instead of "holdings" and "cash".
+PortfolioRequest portfolio_from_request(const HttpRequest& req, const Workspace& ws) {
   const Json body = req.json();
-  Portfolio p;
+  PortfolioRequest r;
+  Portfolio& p = r.portfolio;
   p.name = svc::required_string(body, "name", kMaxNameLength);
   p.dataset = svc::required_string(body, "dataset", 64);
   const auto ds = require_dataset(ws, p.dataset, "dataset");
   const Json& holdings = body["holdings"];
   if (!holdings.is_null()) p.holdings = parse_holdings(holdings, *ds, "holdings");
   p.cash = svc::number_field(body, "cash", 0.0, 0.0, 1e15);
-  return p;
+  const Json& txs = body["transactions"];
+  r.edit.holdings = !holdings.is_null() || !body["cash"].is_null();
+  r.edit.transactions = !txs.is_null();
+  if (r.edit.transactions) p.transactions = parse_transactions(txs, *ds, "transactions");
+  if (!p.transactions.empty() && r.edit.holdings)
+    svc::value_error("transactions", "give either 'transactions' or 'holdings' and 'cash', not both: a ledger "
+                                     "portfolio's holdings and cash come from replaying its transactions");
+  return r;
 }
 
 Json priced_portfolio(const Portfolio& p, const Workspace& ws) {
@@ -156,7 +174,7 @@ void register_workspace_routes(net::Router& router, Workspace& ws) {
   });
 
   router.post("/api/portfolios", [w](const HttpRequest& req) {
-    const Portfolio p = w->create_portfolio(portfolio_from_request(req, *w));
+    const Portfolio p = w->create_portfolio(portfolio_from_request(req, *w).portfolio);
     return HttpResponse::json(priced_portfolio(p, *w), 201);
   });
 
@@ -170,7 +188,8 @@ void register_workspace_routes(net::Router& router, Workspace& ws) {
   router.put("/api/portfolios/:id", [w](const HttpRequest& req) {
     const std::string& id = req.param("id");
     if (!w->portfolio(id)) throw ApiError::not_found("portfolio '" + id + "' not found");
-    const auto p = w->update_portfolio(id, portfolio_from_request(req, *w));
+    PortfolioRequest r = portfolio_from_request(req, *w);
+    const auto p = w->update_portfolio(id, std::move(r.portfolio), r.edit);
     if (!p) throw ApiError::not_found("portfolio '" + id + "' not found");
     return HttpResponse::json(priced_portfolio(*p, *w));
   });

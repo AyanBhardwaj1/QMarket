@@ -25,6 +25,9 @@ void register_lab_routes(net::Router& router, Workspace& ws);
 void register_options_routes(net::Router& router);
 /// /api/execution/plan
 void register_execution_routes(net::Router& router);
+/// /api/portfolios/:id/transactions*, /api/portfolios/:id/ledger/start,
+/// /api/ledger/example, /api/performance, /api/rebalance
+void register_ledger_routes(net::Router& router, Workspace& ws);
 // The arena registers itself: ArenaManager::register_routes(net::Router&)
 // adds /api/arena/* and the WebSocket route /ws/arena/:id.
 

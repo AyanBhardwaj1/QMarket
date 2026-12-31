@@ -308,6 +308,13 @@ int run_check(std::uint16_t port, bool have_ui) {
        R"({"spot":100,"rate":0.04,"vol":0.25,"legs":[{"instrument":"call","side":"long","quantity":1,"strike":100,"days":30},)"
        R"({"instrument":"call","side":"short","quantity":1,"strike":110,"days":30}]})"},
       {"pairs scan", "POST", "/api/pairs/scan", R"({"dataset":"demo","max_results":5})"},
+      {"performance", "POST", "/api/performance",
+       R"({"dataset":"demo","benchmark":"BOND-AGG","transactions":[)"
+       R"({"date":"2018-01-02","type":"deposit","amount":10000},)"
+       R"({"date":"2018-01-02","type":"buy","symbol":"TECH-1","shares":30},)"
+       R"({"date":"2020-06-01","type":"deposit","amount":5000},)"
+       R"({"date":"2020-06-01","type":"buy","symbol":"BOND-AGG","shares":30},)"
+       R"({"date":"2022-03-01","type":"sell","symbol":"TECH-1","shares":10}]})"},
       {"regimes", "POST", "/api/regimes",
        R"({"dataset":"demo","weights":{"TECH-1":0.3,"BOND-AGG":0.4,"GOLD-SPOT":0.3},"lookback_days":756})"},
       {"strategy lab", "POST", "/api/lab/run", R"({"dataset":"demo","rule":"ma_crossover","cost_bps":5})"},
@@ -480,6 +487,7 @@ int main(int argc, char** argv) {
     qm::app::register_lab_routes(router, workspace);
     qm::app::register_options_routes(router);
     qm::app::register_execution_routes(router);
+    qm::app::register_ledger_routes(router, workspace);
     arena.register_routes(router);
     qm::app::register_backup_routes(router, opt.data_dir, restored);
 

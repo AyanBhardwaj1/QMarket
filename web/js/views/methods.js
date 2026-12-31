@@ -93,6 +93,33 @@ const GROUPS = [
     ],
   },
   {
+    id: 'performance', title: 'Performance and tax lots', methods: [
+      {
+        id: 'twr-mwr', name: 'Time-weighted and money-weighted returns', used: [['Performance', '#/performance']],
+        what: 'The time-weighted return chains the daily returns of the holdings, with each deposit or withdrawal dividing the period, so the size and timing of the flows do not move it: it measures the investments and is the figure to compare with funds and benchmarks. The money-weighted return is the internal rate of return of your own flows: the single yearly rate that grows every deposit, less every withdrawal, into today\'s value. It is found by a bracketed root search over the whole range of rates; when no rate fits (for example, when no money comes back) none is shown, and when several fit, the one closest to zero growth is. The benchmark gets the same dated flows, so both measures can be compared like with like.',
+        formula: 'TWR = ∏ V_t / (V_(t−1) + F_t) − 1,   Σ CF_i · (1 + r)^(−(d_i − d_0)/365) = 0',
+        refs: ['CFA Institute (2020). Global Investment Performance Standards (GIPS) for Firms, section 2: input data and calculation methodology.', 'Bacon, C. (2008). Practical Portfolio Performance Measurement and Attribution, 2nd ed. Wiley.', 'Brent, R. (1973). Algorithms for Minimization without Derivatives. Prentice-Hall.'],
+      },
+      {
+        id: 'modified-dietz', name: 'Modified Dietz', used: [['Performance', '#/performance']],
+        what: 'The monthly and yearly cells of the calendar. The gain over the period is divided by the starting value plus each flow weighted by the share of the period it was invested. It is close to the true time-weighted return when flows are small against the account, and needs only the values at the two ends.',
+        formula: 'R = (V₁ − V₀ − ΣF_i) / (V₀ + Σ w_i·F_i),   w_i = (D − d_i) / D',
+        refs: ['Dietz, P. (1968). Components of a measurement model: rate of return, risk, and timing. Journal of Finance 23(2).', 'CFA Institute. GIPS guidance statement on calculation methodology.'],
+      },
+      {
+        id: 'tax-lots', name: 'Tax lots: FIFO, LIFO, HIFO and average cost', used: [['Performance', '#/performance']],
+        what: 'Every purchase opens a lot with its own date and cost, fees included. A sale takes shares from lots in a chosen order: oldest first (FIFO), newest first (LIFO) or most expensive first (HIFO, which realises the least gain now), or from one pool at the average cost. The gain is long term when the shares were held for more than a year. The method changes when a gain is realised, not its total: realised plus unrealised gain is the same under all four.',
+        refs: ['Internal Revenue Service. Publication 550, Investment Income and Expenses (holding period, identifying the shares sold, average basis).', 'Internal Revenue Service. Publication 551, Basis of Assets.'],
+      },
+      {
+        id: 'rebalancing', name: 'Rebalancing to target weights', used: [['Performance', '#/performance']],
+        what: 'A holding is traded only when its weight is further from target than the band, and then back to target. Cash has a target too, the buffer; when the trades leave it off target, holdings inside their bands that lean the right way are moved toward target together until it is back. Trades smaller than the minimum are dropped. With whole shares, buys are rounded down and sells to the nearest share, the cash left over buys single shares where they narrow a gap, and cash never goes below zero. With a ledger, sells take the highest-cost lots first, so the estimated realised gain is as small as the lots allow.',
+        formula: 'trade_i = (w*_i − w_i) · V   when |w_i − w*_i| > band',
+        refs: ['Masters, S. (2003). Rebalancing. Journal of Portfolio Management 29(3).', 'Daryanani, G. (2008). Opportunistic rebalancing: a new paradigm for wealth managers. Journal of Financial Planning 21(1).'],
+      },
+    ],
+  },
+  {
     id: 'options', title: 'Options', methods: [
       {
         id: 'black-scholes', name: 'Black–Scholes', used: [['Options lab', '#/options']],

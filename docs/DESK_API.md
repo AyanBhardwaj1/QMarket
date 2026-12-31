@@ -170,17 +170,214 @@ Returns 204. The demo dataset cannot be deleted (409).
 ## Portfolios
 
 ### `GET /api/portfolios`
-`{"portfolios": [{"id", "name", "dataset", "holdings": [{"symbol", "shares"}], "cash", "value", "as_of", "updated_at"}]}`
+`{"portfolios": [{"id", "name", "dataset", "holdings": [{"symbol", "shares"}], "cash", "value", "as_of",
+"transactions": [], "updated_at", "created_at"}]}`
+
+`transactions` is the portfolio's ledger (see [Ledger and performance](#ledger-and-performance)),
+in replay order, each in the served form below; it is `[]` for a portfolio whose holdings are
+entered by hand. When it is not empty, `holdings` (in order of first purchase) and `cash` are
+what replaying it leaves, derived on every write.
 
 ### `POST /api/portfolios`
-Request `{"name", "dataset", "holdings", "cash"}`; response 201 with the stored portfolio
-(`id` assigned). Unknown symbols and negative share counts are a 422.
+Request `{"name", "dataset", "holdings", "cash"}`, or `{"name", "dataset", "transactions": [...]}`
+for a ledger portfolio; response 201 with the stored portfolio (`id` assigned). Unknown symbols
+and negative share counts are a 422; so are transactions that do not replay (the message names
+`transactions[k]`) and `transactions` sent together with `holdings` or `cash`.
 
 ### `GET|PUT|DELETE /api/portfolios/:id`
-PUT takes the same body as POST.
+PUT takes the same body as POST, and replaces the name and dataset. For a ledger portfolio:
+* a body without `holdings`, `cash` and `transactions` renames it and keeps the ledger;
+* `holdings` or `cash` is a **409**: its holdings come from the ledger and cannot be set by hand;
+* `transactions` replaces the ledger (`[]` ends it, and the portfolio takes holdings again).
 
 A portfolio named "Demo balanced portfolio" over the demo dataset is created when the
 workspace is first opened.
+
+Stored files (`portfolios/<id>.json`, format 1) gained a `transactions` member with the ledger
+in its stored form (the served form without `value` and `cash_effect`, and with only the fields
+its type uses). Files written before it existed have no such member and load as portfolios
+without a ledger. On load a ledger is replayed again, and a file whose ledger no longer replays
+is skipped and listed in the load warnings, like any other unreadable file.
+
+## Ledger and performance
+
+A ledger is a list of dated transactions on the portfolio's dataset calendar. Replaying it in
+date order (and in entry order within a date) gives the positions and cash on every day.
+
+Transaction (served form):
+```json
+{"id": "t7", "date": "2021-07-01", "type": "buy|sell|deposit|withdrawal|dividend|fee",
+ "symbol": "TECH-1", "shares": 20, "price": 183.12, "fee": 1, "amount": null, "note": "",
+ "value": 3662.4, "cash_effect": -3663.4}
+```
+* `buy` and `sell` take `symbol`, `shares` > 0, `price` > 0 and `fee` ≥ 0; `amount` is absent.
+  `price` defaults to that day's close. A buy's fee is part of its lot's cost basis; a sell's
+  fee is deducted from its proceeds.
+* `deposit`, `withdrawal` and `fee` take `amount` > 0; `dividend` takes `symbol` and `amount`.
+  `symbol`, `shares` and `price` are null on these, and `fee` is 0.
+* `value` is shares × price (or the amount); `cash_effect` is its signed effect on cash.
+* `id` is assigned by the server (`t1`, `t2`, …, never reused within a portfolio); one sent in
+  a request is ignored.
+* The date must be a trading day of the dataset; the error names the nearest ones.
+* Replay rules: a sell of more shares than are held then is refused; cash may not end a day
+  below zero (no margin), so a buy must be funded on or before its day (within a day, a sale
+  may follow the buy it funds). Either failure is a 422 naming the transaction:
+  `field 'transactions[3]': sells 15 shares of TECH-1 on 2020-03-02 but only 10 are held then`.
+
+### `GET /api/portfolios/:id/transactions`
+`{"portfolio": {...}, "transactions": [...], "count": 9}`. The portfolio object is the one of
+`GET /api/portfolios/:id`.
+
+### `POST /api/portfolios/:id/transactions`
+Appends one transaction (the body is the transaction) or several (`{"transactions": [...]}`),
+and re-derives holdings and cash. Response 201: the `GET` body plus `"added": ["t8", "t9"]`.
+* 422 when a transaction is invalid or the ledger no longer replays with it: the message names
+  `transactions[k]` (or "the new transaction" for a single one) and the ledger is unchanged.
+* 409 when the portfolio has hand-entered holdings and no ledger: start the ledger first.
+
+### `DELETE /api/portfolios/:id/transactions/:tid`
+Response 200: the `GET` body plus `"removed": "t5"`. 404 for an unknown transaction; 409 when
+the rest of the ledger no longer replays without it (for example, the deposit that funds a
+later buy), with the reason.
+
+### `POST /api/portfolios/:id/transactions/import`
+Request `{"csv": "<file contents>", "mode": "append|replace"}` (default `append`, at most
+8 MiB). The header row names at least `date` and `type`, and as needed `symbol`, `shares`,
+`price`, `amount`, `fee` and `note`, in any order and case; common aliases are understood
+(`trade date`, `action`, `ticker`, `quantity`, `units`, `value`, `total`, `commission`,
+`memo`, …), and so are type words such as `bought`, `sold`, `contribution`, `transfer in`,
+`distribution` and `charge`. Separators, quoting, decimal commas and date formats are detected
+as for dataset import. Negative amounts and share counts are read as their size. A missing
+price is the day's close; a date that is not a trading day moves to the next one within a
+week, with a warning. Response 201: the `GET` body plus `"added"` and
+`"report": {"rows_read", "imported", "mode", "date_format", "separator", "warnings"}`.
+The import is all or nothing: the first row that does not parse or replay is a 422 naming its
+line (`field 'csv': line 7: ...`). Appending to a portfolio with hand-entered holdings and no
+ledger is a 409; `"mode": "replace"` replaces them.
+
+### `POST /api/portfolios/:id/ledger/start`
+Request `{"date": "2024-01-02", "replace": false}`. Starts a ledger from the current holdings:
+a deposit of their value at that day's closes plus the cash, then a buy of each holding at
+those closes. Replaying it reproduces the holdings and the cash. Response 201 as for `POST
+.../transactions`. 409 when the portfolio already has a ledger (unless `replace` is true);
+422 for a date off the calendar or a portfolio with nothing in it.
+
+### `POST /api/ledger/example`
+Creates the "Example ledger" portfolio on the demo dataset, deterministic: 10,000 deposited on
+the first trading day of 2018 and 750 on the first trading day of every later month, each
+month's cash spent on whole shares of whichever of TECH-1, CONS-1, BOND-AGG and REIT-1 is
+furthest below a 25/25/35/15 mix (fee 1 per trade); a sale of 40% of TECH-1 and a 3,000
+withdrawal in July 2021; a REIT-1 dividend each December; and a 30 account fee each January
+from 2019. Response 201 `{"portfolio": {...}, "created": true}`; when the workspace already has
+it, 200 with that portfolio and `"created": false`.
+
+### `POST /api/performance`
+Request:
+```json
+{"portfolio": "<id>" /* or "dataset" + "transactions" */, "lot_method": "fifo",
+ "benchmark": "equal_weight", "flow_timing": "start_of_day", "max_points": 1000}
+```
+* `lot_method`: `fifo` (default), `lifo`, `hifo` (highest cost first) or `average`.
+* `benchmark`: a symbol of the dataset, or `equal_weight` (default): the dataset's assets in
+  equal weights, rebalanced daily. The benchmark account receives the same dated deposits and
+  withdrawals at its closes.
+* `flow_timing`: deposits and withdrawals count at the start of their day (default; money
+  invested only at the close sits in cash for the day) or at its end.
+* A portfolio without transactions is a 409.
+
+Response:
+```json
+{"portfolio": {"id", "name"}, "dataset": "demo", "synthetic": true,
+ "start": "2018-01-01", "end": "2025-08-29", "period_days": 2797, "years": 7.66, "annualised": true,
+ "lot_method": "fifo", "flow_timing": "start_of_day", "transactions": 203,
+ "benchmark": {"kind": "equal_weight|symbol", "symbol": null, "label": "Equal weight", "exhausted_on": null},
+ "series": {"value": {"dates": [], "values": []}, "invested": {}, "cash": {}, "benchmark": {},
+            "twr": {}, "drawdown": {}},
+ "returns": {"twr_total", "twr_ann", "mwr_total", "mwr_ann",
+             "benchmark_twr_total", "benchmark_twr_ann", "benchmark_mwr_total", "benchmark_mwr_ann"},
+ "summary": {"value", "cash", "deposits", "withdrawals", "net_contributions", "gain", "dividends", "fees",
+             "benchmark_value", "cash_weight_avg"},
+ "risk": {"max_drawdown", "peak", "trough", "recovery", "ann_vol"},
+ "calendar": [{"year": 2018, "months": [-0.011, null], "year_return": -0.059}],
+ "realised": {"total", "short_term", "long_term",
+              "by_year": [{"year", "short_term", "long_term", "total", "proceeds", "cost", "sales"}],
+              "sales": [{"transaction", "date", "symbol", "shares", "proceeds", "cost", "gain",
+                         "short_term", "long_term"}]},
+ "lots": [{"symbol", "transaction", "opened", "shares", "cost_per_share", "cost_basis", "price", "value",
+           "unrealised", "unrealised_pct", "holding_days", "term": "short|long"}],
+ "unrealised": {"total", "short_term", "long_term"},
+ "positions": [{"symbol", "shares", "price", "value", "weight", "cost_basis", "unrealised"}],
+ "methods": [{"method", "realised_total", "short_term", "long_term", "unrealised"}],
+ "notes": ["..."]}
+```
+* The period runs from the first transaction to the dataset's last date.
+* `twr_*` is the time-weighted return of the holdings: daily returns
+  r = V / (V_prev + F) − 1 (start of day) or (V − F) / V_prev − 1 (end of day), with F the
+  day's net deposits less withdrawals, chain-linked. It does not depend on when money went in
+  or out. Dividends and fees are part of the return, not flows.
+* `mwr_*` is the money-weighted return (XIRR, Actual/365): the rate at which the dated
+  deposits, withdrawals and the final value have zero net present value. It is null when no
+  rate solves it (for example, when there is no money coming back).
+* `*_ann` is null for periods shorter than a year, which are not annualised (GIPS);
+  `annualised` says which applies. `*_total` is over the whole period.
+* `series` holds daily values downsampled to at most `max_points` points each (LTTB):
+  `value` (account), `invested` (cumulative net deposits), `cash`, `benchmark` (benchmark
+  account), `twr` (growth of the time-weighted index, minus one) and `drawdown` (of that index).
+* `calendar` has one entry per year from the first transaction; `months` has twelve entries,
+  null where the month has no data. Months and years use Modified Dietz (Dietz 1968).
+* `risk.max_drawdown` is the largest fall of the time-weighted index (a positive fraction);
+  `recovery` is null when it has not recovered. `ann_vol` is the standard deviation of the
+  daily time-weighted returns × √252.
+* `summary.gain` is value − net contributions; it includes dividends and is after all fees.
+* Realised gains are short term or long term by holding period (more than 365 days is long
+  term). Under average cost the basis is the pool's average and the holding period is taken
+  first in, first out. `methods` repeats realised and unrealised gains under all four methods;
+  their sum is the same under each.
+* `benchmark.exhausted_on` is the date a withdrawal was larger than the benchmark account
+  (which was then emptied), null otherwise.
+
+### `POST /api/rebalance`
+Request:
+```json
+{"portfolio": "<id>" /* or "dataset" + "holdings" (+ "cash") or + "transactions" */,
+ "target": {"weights": {"TECH-1": 0.25, "BOND-AGG": 0.75}},
+ "band": 0.02, "min_trade": 0, "cash_buffer": 0, "whole_shares": true, "lot_aware": true,
+ "lot_method": "fifo", "cost_bps": 0}
+```
+* `target.weights` are weights of the risky assets, scaled to sum to one; `cash_buffer` is the
+  target weight of cash in [0, 0.95]. A holding without a target has target 0.
+* `band` is an absolute weight in [0, 1]: a position more than `band` from its target is traded
+  back to it; positions inside their band are left alone, except that when the trades leave
+  cash outside its own band (or short), the positions whose gap points the right way are moved
+  toward target by a common fraction until cash is back at its target.
+* Trades smaller than `min_trade` (currency) are dropped. With `whole_shares`, buys are rounded
+  down and sells to the nearest share (a position with target 0 is sold entirely), then the
+  remaining cash buys one share at a time of the position furthest below target while a share
+  narrows that gap; cash never goes below zero (nor below the cash buffer when rounding).
+* `cost_bps` is charged on each trade's value and comes out of cash.
+* With a ledger, each sale's estimated realised gain comes from the open lots (history under
+  `lot_method`): `lot_aware` sells take the highest-cost lots first, which realises the least
+  gain. Without a ledger the gains are null. Prices are the dataset's last closes.
+
+Response:
+```json
+{"portfolio": {"id", "name"}, "dataset": "demo", "synthetic": true, "as_of": "2025-08-29", "has_ledger": true,
+ "options": {"band", "min_trade", "cash_buffer", "whole_shares", "lot_aware", "lot_method", "cost_bps"},
+ "trades": [{"symbol", "side": "buy|sell", "shares", "price", "value", "cost",
+             "est_realised_gain", "short_term", "long_term"}],
+ "weights": [{"symbol", "shares_before", "shares_after", "price", "target", "before", "after",
+              "outside_before", "outside_after"}],
+ "cash_weight": {"target", "before", "after"},
+ "value", "value_after", "cash_before", "cash_after", "traded_value", "turnover", "est_cost",
+ "est_realised_gain", "max_abs_deviation", "max_abs_deviation_before", "distance_before", "distance_after",
+ "rounding_cash", "notes": ["..."]}
+```
+* `weights` lists the held positions, then the targeted ones not held; weights are of total
+  value. `turnover` is traded value / value. `max_abs_deviation` is the largest |weight −
+  target| after the trades over the positions and cash; `distance_*` is half the sum of
+  |weight − target|. `rounding_cash` is the cash above target left by whole-share rounding.
+* 422 for unknown symbols, negative or all-zero targets, out-of-range options, or a portfolio
+  with no value.
 
 ## Portfolio risk
 

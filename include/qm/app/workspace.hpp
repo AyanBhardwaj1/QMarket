@@ -3,7 +3,7 @@
 // their persistence in a folder the user controls.
 //
 //   <dir>/datasets/<id>.json     imported datasets
-//   <dir>/portfolios/<id>.json   saved portfolios
+//   <dir>/portfolios/<id>.json   saved portfolios (with their transaction ledgers)
 //   <dir>/workspace.json         marker written on first open
 //
 // The demo universe is regenerated deterministically at every start and never
@@ -21,9 +21,17 @@
 // * Mutating members validate their input against the current state under the
 //   write lock and report failures as net::ApiError (404 unknown id, 409
 //   conflict, 422 semantic error), ready for the HTTP layer.
+// * A portfolio may keep a transaction ledger (qm/app/ledger.hpp). Its
+//   holdings and cash are then whatever replaying the ledger leaves, derived on
+//   every write and again on load (the stored holdings are only a copy for
+//   people reading the file); they cannot be set by hand. The ledger is kept
+//   in replay order (by date, then as entered) with ids t1, t2, ... unique
+//   within the portfolio. Files written before ledgers existed simply have no
+//   "transactions" member and load as portfolios without one.
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -32,6 +40,7 @@
 #include <string_view>
 #include <vector>
 
+#include "qm/app/ledger.hpp"
 #include "qm/core/rng.hpp"
 #include "qm/net/json.hpp"
 
@@ -80,9 +89,20 @@ struct Portfolio {
   std::string dataset;
   std::vector<Holding> holdings;
   double cash = 0;
+  std::vector<Transaction> transactions;  // the ledger; empty for a portfolio without one
   std::string created_at;
   std::string updated_at;
 };
+
+/// What an update of a portfolio changes besides its name and dataset.
+struct PortfolioEdit {
+  bool holdings = true;       // the request gave holdings or cash
+  bool transactions = false;  // the request gave a transaction list, which replaces the ledger
+};
+
+/// Names a new transaction (by its position in the request) in error messages,
+/// e.g. "field 'transactions[2]'" or "line 7".
+using TransactionLabel = std::function<std::string(std::size_t index)>;
 
 class Workspace {
  public:
@@ -112,11 +132,31 @@ class Workspace {
   std::optional<Portfolio> portfolio(std::string_view id) const;
   /// Assigns id and timestamps. Throws ApiError 404 when the dataset is
   /// unknown, 422 for unknown or duplicate symbols, negative or non-finite
-  /// share counts and negative cash.
+  /// share counts and negative cash. With transactions, the holdings and cash
+  /// are derived from them (422 naming "transactions[k]" when they do not
+  /// replay, or when holdings or cash are given too).
   Portfolio create_portfolio(Portfolio p);
-  /// Replaces name, dataset, holdings and cash; nullopt when the id is unknown.
-  std::optional<Portfolio> update_portfolio(std::string_view id, Portfolio p);
+  /// Replaces name and dataset, and holdings and cash or the ledger as `edit`
+  /// says; nullopt when the id is unknown. Without edit.transactions the
+  /// stored ledger is kept, and when there is one, edit.holdings is a 409
+  /// (hand-entered holdings are refused for a ledger portfolio).
+  std::optional<Portfolio> update_portfolio(std::string_view id, Portfolio p, PortfolioEdit edit = {});
   bool remove_portfolio(std::string_view id);
+
+  // --- ledgers -------------------------------------------------------------
+  /// Appends `txs` (fresh ids are assigned) to the ledger, or replaces it with
+  /// `replace`, and re-derives holdings and cash. nullopt when the id is
+  /// unknown. A ledger that no longer replays is a 422 naming the offending
+  /// transaction: label(k) for txs[k] (default "field 'transactions[k]'"), or
+  /// "transaction t<n>" for one already stored. `added`, when given, receives
+  /// the ids given to txs, in their order.
+  std::optional<Portfolio> add_transactions(std::string_view id, std::vector<Transaction> txs, bool replace = false,
+                                            const TransactionLabel& label = {},
+                                            std::vector<std::string>* added = nullptr);
+  /// Removes one transaction. nullopt when the portfolio is unknown; ApiError
+  /// 404 when the transaction is, 409 when the rest of the ledger no longer
+  /// replays (for example, a buy that a later sell needs).
+  std::optional<Portfolio> remove_transaction(std::string_view id, std::string_view tid);
 
   /// Problems met while loading the folder (unreadable or invalid files).
   std::vector<std::string> load_warnings() const;
@@ -125,7 +165,14 @@ class Workspace {
   void load_datasets();
   void load_portfolios();
   std::string new_id_locked(bool for_dataset);
+  std::shared_ptr<const Dataset> dataset_locked(std::string_view id) const;
   void check_portfolio_locked(const Portfolio& p) const;
+  /// Replays p.transactions (when any): sorts them into replay order and sets
+  /// p.holdings and p.cash. On failure throws ApiError `status` whose message
+  /// names transaction k as label(k) for k >= n_stored (new ones, at k -
+  /// n_stored) and as "transaction <id>" below.
+  void derive_ledger_locked(Portfolio& p, std::size_t n_stored, const TransactionLabel& label,
+                            int status = 422) const;
 
   std::filesystem::path dir_;
   mutable std::shared_mutex mu_;
@@ -146,8 +193,9 @@ net::Json dataset_json(const Dataset& d);
 /// Inverse of dataset_json (plus "created_at"); throws std::invalid_argument.
 Dataset dataset_from_json(const net::Json& j);
 
-/// {"id","name","dataset","holdings","cash","value","as_of","updated_at",
-/// "created_at"}; value and as_of are priced from `priced_by` (null without it).
+/// {"id","name","dataset","holdings","cash","value","as_of","transactions",
+/// "updated_at","created_at"}; value and as_of are priced from `priced_by`
+/// (null without it); transactions in their served form (ledger.hpp).
 net::Json portfolio_json(const Portfolio& p, const Dataset* priced_by);
 /// Inverse of portfolio_json for stored files; throws std::invalid_argument.
 Portfolio portfolio_from_json(const net::Json& j);

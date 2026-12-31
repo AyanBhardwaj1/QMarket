@@ -209,6 +209,9 @@ Json portfolio_json(const Portfolio& p, const Dataset* ds) {
   j["cash"] = p.cash;
   j["value"] = priced ? svc::num(value) : Json();
   j["as_of"] = priced && !ds->dates.empty() ? Json(ds->dates.back()) : Json();
+  Json txs = Json::array();
+  for (const Transaction& t : p.transactions) txs.push_back(transaction_json(t, true));
+  j["transactions"] = std::move(txs);
   j["updated_at"] = p.updated_at;
   j["created_at"] = p.created_at;
   return j;
@@ -227,6 +230,11 @@ Portfolio portfolio_from_json(const Json& j) {
   if (!hs.is_null() && !hs.is_array()) throw std::invalid_argument("'holdings' must be an array");
   if (hs.is_array())
     for (const Json& h : hs.as_array()) p.holdings.push_back({member_string(h, "symbol"), h.number("shares")});
+  // Files written before ledgers existed have no "transactions" member.
+  const Json& txs = j["transactions"];
+  if (!txs.is_null() && !txs.is_array()) throw std::invalid_argument("'transactions' must be an array");
+  if (txs.is_array())
+    for (const Json& t : txs.as_array()) p.transactions.push_back(transaction_from_json(t));
   return p;
 }
 
@@ -247,9 +255,37 @@ Json stored_portfolio(const Portfolio& p) {
   }
   j["holdings"] = std::move(holdings);
   j["cash"] = p.cash;
+  Json txs = Json::array();
+  for (const Transaction& t : p.transactions) txs.push_back(transaction_json(t));
+  j["transactions"] = std::move(txs);
   j["created_at"] = p.created_at;
   j["updated_at"] = p.updated_at;
   return j;
+}
+
+bool valid_tx_id(std::string_view id, unsigned long long& n) noexcept {
+  if (id.size() < 2 || id.size() > 10 || id[0] != 't' || id[1] == '0') return false;
+  n = 0;
+  for (char c : id.substr(1)) {
+    if (c < '0' || c > '9') return false;
+    n = n * 10 + static_cast<unsigned long long>(c - '0');
+  }
+  return true;
+}
+
+/// Keeps well-formed, unique ids ("t<n>") from the first `keep` transactions
+/// and gives every other transaction the next free number.
+void assign_tx_ids(std::vector<Transaction>& txs, std::size_t keep) {
+  std::set<std::string> used;
+  std::vector<bool> ok(txs.size(), false);
+  unsigned long long next = 1, n = 0;
+  for (std::size_t k = 0; k < keep && k < txs.size(); ++k)
+    if (valid_tx_id(txs[k].id, n) && used.insert(txs[k].id).second) {
+      ok[k] = true;
+      next = std::max(next, n + 1);
+    }
+  for (std::size_t k = 0; k < txs.size(); ++k)
+    if (!ok[k]) txs[k].id = "t" + std::to_string(next++);
 }
 
 }  // namespace
@@ -318,6 +354,8 @@ void Workspace::load_portfolios() {
       Portfolio pf = portfolio_from_json(Json::parse(read_file(p)));
       if (!valid_stored_id(pf.id)) throw std::invalid_argument("invalid id '" + pf.id + "'");
       if (p.stem().string() != pf.id) throw std::invalid_argument("id '" + pf.id + "' does not match the file name");
+      assign_tx_ids(pf.transactions, pf.transactions.size());
+      derive_ledger_locked(pf, pf.transactions.size(), {});
       check_portfolio_locked(pf);
       loaded.push_back(std::move(pf));
     } catch (const std::exception& e) {
@@ -395,15 +433,15 @@ bool Workspace::remove_dataset(std::string_view id) {
   return true;
 }
 
+std::shared_ptr<const Dataset> Workspace::dataset_locked(std::string_view id) const {
+  if (id == kDemoDatasetId) return demo_;
+  const auto it = datasets_.find(id);
+  return it == datasets_.end() ? nullptr : it->second;
+}
+
 void Workspace::check_portfolio_locked(const Portfolio& p) const {
   if (svc::trim(p.name).empty()) throw ApiError::unprocessable("field 'name': must not be empty");
-  std::shared_ptr<const Dataset> ds;
-  if (p.dataset == kDemoDatasetId) {
-    ds = demo_;
-  } else {
-    const auto it = datasets_.find(p.dataset);
-    if (it != datasets_.end()) ds = it->second;
-  }
+  const std::shared_ptr<const Dataset> ds = dataset_locked(p.dataset);
   if (!ds) throw ApiError::not_found("dataset '" + p.dataset + "' not found");
   if (!(std::isfinite(p.cash) && p.cash >= 0.0))
     throw ApiError::unprocessable("field 'cash': must be zero or positive");
@@ -435,8 +473,50 @@ std::optional<Portfolio> Workspace::portfolio(std::string_view id) const {
   return it->second;
 }
 
+void Workspace::derive_ledger_locked(Portfolio& p, std::size_t n_stored, const TransactionLabel& label,
+                                     int status) const {
+  if (p.transactions.empty()) return;
+  if (p.transactions.size() > kMaxTransactions)
+    throw ApiError(status, status == 409 ? "conflict" : "unprocessable",
+                   "a ledger holds at most " + std::to_string(kMaxTransactions) + " transactions");
+  const std::shared_ptr<const Dataset> ds = dataset_locked(p.dataset);
+  if (!ds) throw ApiError::not_found("dataset '" + p.dataset + "' not found");
+  LedgerReplay r;
+  try {
+    r = replay_ledger(*ds, p.transactions);
+  } catch (const LedgerError& e) {
+    const std::size_t k = e.index();
+    std::string msg;
+    if (k < n_stored) {
+      const Transaction& t = p.transactions[k];
+      msg = "transaction " + t.id + " (" + describe_transaction(t) + ")" +
+            (e.field().empty() ? " " + std::string(e.what()) : ": " + e.field() + ": " + e.what());
+    } else {
+      const std::size_t j = k - n_stored;
+      msg = (label ? label(j) : "field 'transactions[" + std::to_string(j) + "]'") + ": " +
+            (e.field().empty() ? std::string(e.what()) : e.field() + ": " + e.what());
+    }
+    throw ApiError(status, status == 409 ? "conflict" : "unprocessable", msg);
+  }
+  std::vector<Transaction> sorted;
+  sorted.reserve(p.transactions.size());
+  for (std::size_t k : r.order) sorted.push_back(std::move(p.transactions[k]));
+  p.transactions = std::move(sorted);
+  p.holdings.clear();
+  for (std::size_t a : r.first_buy)
+    if (r.shares[a] > 0.0) p.holdings.push_back({ds->assets[a].symbol, r.shares[a]});
+  p.cash = std::round(r.final_cash * 1e6) / 1e6;  // drop the float dust of summing cents
+}
+
 Portfolio Workspace::create_portfolio(Portfolio p) {
   std::unique_lock lk(mu_);
+  if (!p.transactions.empty()) {
+    if (!p.holdings.empty() || p.cash != 0.0)
+      throw ApiError::unprocessable("give either 'transactions' or 'holdings' and 'cash', not both: a ledger "
+                                    "portfolio's holdings and cash come from replaying its transactions");
+    assign_tx_ids(p.transactions, p.transactions.size());
+    derive_ledger_locked(p, 0, {});
+  }
   check_portfolio_locked(p);
   p.id = new_id_locked(false);
   p.created_at = p.updated_at = dates::utc_timestamp();
@@ -446,13 +526,85 @@ Portfolio Workspace::create_portfolio(Portfolio p) {
   return p;
 }
 
-std::optional<Portfolio> Workspace::update_portfolio(std::string_view id, Portfolio p) {
+std::optional<Portfolio> Workspace::update_portfolio(std::string_view id, Portfolio p, PortfolioEdit edit) {
   std::unique_lock lk(mu_);
   const auto it = portfolios_.find(id);
   if (it == portfolios_.end()) return std::nullopt;
+  if (edit.transactions) {
+    if (!p.transactions.empty() && edit.holdings)
+      throw ApiError::unprocessable("give either 'transactions' or 'holdings' and 'cash', not both: a ledger "
+                                    "portfolio's holdings and cash come from replaying its transactions");
+    assign_tx_ids(p.transactions, p.transactions.size());
+    derive_ledger_locked(p, 0, {});
+  } else {
+    p.transactions = it->second.transactions;
+    if (!p.transactions.empty()) {
+      if (edit.holdings)
+        throw ApiError::conflict("portfolio '" + it->second.name +
+                                 "' keeps a transaction ledger, so its holdings and cash come from replaying it and "
+                                 "cannot be set by hand; add transactions instead, or send 'transactions' to replace "
+                                 "the ledger");
+      derive_ledger_locked(p, p.transactions.size(), {});
+    }
+  }
   check_portfolio_locked(p);
   p.id = it->second.id;
   p.created_at = it->second.created_at;
+  p.updated_at = dates::utc_timestamp();
+  svc::write_file_atomic(dir_ / "portfolios" / (p.id + ".json"), stored_portfolio(p).dump(2));
+  it->second = p;
+  return p;
+}
+
+std::optional<Portfolio> Workspace::add_transactions(std::string_view id, std::vector<Transaction> txs, bool replace,
+                                                     const TransactionLabel& label, std::vector<std::string>* added) {
+  std::unique_lock lk(mu_);
+  const auto it = portfolios_.find(id);
+  if (it == portfolios_.end()) return std::nullopt;
+  Portfolio p = it->second;
+  if (replace) p.transactions.clear();
+  const std::size_t n_stored = p.transactions.size();
+  if (n_stored + txs.size() > kMaxTransactions)
+    throw ApiError::unprocessable("a ledger holds at most " + std::to_string(kMaxTransactions) + " transactions; this "
+                                  "one has " + std::to_string(n_stored) + " and " + std::to_string(txs.size()) +
+                                  " were sent");
+  for (Transaction& t : txs) p.transactions.push_back(std::move(t));
+  assign_tx_ids(p.transactions, n_stored);
+  std::vector<std::string> ids;
+  for (std::size_t k = n_stored; k < p.transactions.size(); ++k) ids.push_back(p.transactions[k].id);
+  derive_ledger_locked(p, n_stored, label);
+  check_portfolio_locked(p);
+  p.updated_at = dates::utc_timestamp();
+  svc::write_file_atomic(dir_ / "portfolios" / (p.id + ".json"), stored_portfolio(p).dump(2));
+  it->second = p;
+  if (added) *added = std::move(ids);
+  return p;
+}
+
+std::optional<Portfolio> Workspace::remove_transaction(std::string_view id, std::string_view tid) {
+  std::unique_lock lk(mu_);
+  const auto it = portfolios_.find(id);
+  if (it == portfolios_.end()) return std::nullopt;
+  Portfolio p = it->second;
+  const auto pos = std::find_if(p.transactions.begin(), p.transactions.end(),
+                                [&](const Transaction& t) { return t.id == tid; });
+  if (pos == p.transactions.end())
+    throw ApiError::not_found("transaction '" + std::string(tid) + "' not found in portfolio '" + p.name + "'");
+  const Transaction removed = *pos;
+  p.transactions.erase(pos);
+  if (p.transactions.empty()) {
+    // Nothing left to replay: the portfolio holds what an empty ledger leaves.
+    p.holdings.clear();
+    p.cash = 0.0;
+  } else {
+    try {
+      derive_ledger_locked(p, p.transactions.size(), {}, 409);
+    } catch (const ApiError& e) {
+      throw ApiError::conflict("cannot delete transaction " + removed.id + " (" + describe_transaction(removed) +
+                               "): without it, " + e.what());
+    }
+  }
+  check_portfolio_locked(p);
   p.updated_at = dates::utc_timestamp();
   svc::write_file_atomic(dir_ / "portfolios" / (p.id + ".json"), stored_portfolio(p).dump(2));
   it->second = p;

@@ -99,7 +99,7 @@ function portfolioEditor(ctx) {
       const ds = store.dataset(p.dataset);
       const item = h('button', { class: 'list-item', type: 'button', 'aria-current': String(p.id === editingId) },
         h('span', { class: 'li-main' }, h('span', { class: 'li-title', text: p.name }),
-          h('span', { class: 'li-sub', text: `${ds ? ds.name : p.dataset} · ${F.plural((p.holdings || []).length, 'holding')}${p.id === store.activeId ? ' · active' : ''}` })),
+          h('span', { class: 'li-sub', text: `${ds ? ds.name : p.dataset} · ${F.plural((p.holdings || []).length, 'holding')}${(p.transactions || []).length ? ' · ledger' : ''}${p.id === store.activeId ? ' · active' : ''}` })),
         h('span', { class: 'li-side', text: F.money(p.value) }));
       item.addEventListener('click', () => edit(p.id));
       listEl.appendChild(item);
@@ -118,7 +118,72 @@ function portfolioEditor(ctx) {
       return;
     }
     if (editingId !== id) return;
-    replace(formHost, buildForm(p, ds));
+    replace(formHost, p && (p.transactions || []).length ? ledgerForm(p, ds) : buildForm(p, ds));
+  }
+
+  /** A portfolio with a transaction ledger: holdings and cash come from replaying it, so they are read-only here. */
+  function ledgerForm(p, ds) {
+    const prices = lastPrices(ds);
+    const nameF = textField({ label: 'Name', value: p.name, maxLength: 80 });
+    const dsF = selectField({
+      label: 'Priced from dataset', value: ds.id,
+      options: store.datasets.map((d) => ({ value: d.id, label: d.name })),
+      hint: 'The ledger is replayed on this dataset\'s calendar and prices.',
+    });
+    const formErr = h('div');
+    const rows = (p.holdings || []).map((hd) => ({ ...hd, price: prices[hd.symbol], value: prices[hd.symbol] ? hd.shares * prices[hd.symbol] : null }));
+    const saveBtn = button('Save changes', { kind: 'primary', type: 'submit' });
+    const activeBtn = p.id !== store.activeId ? button('Make active', { onClick: () => { store.setActive(p.id); renderList(); activeBtn.remove(); toast(`"${p.name}" is now the active portfolio.`, 'good'); } }) : null;
+    const delBtn = button('Delete', {
+      kind: 'danger', iconName: 'trash',
+      onClick: async () => {
+        const ok = await confirmDialog({ title: 'Delete this portfolio?', message: `"${p.name}" and its ledger of ${F.plural(p.transactions.length, 'transaction')} will be removed from your workspace. This cannot be undone.`, confirmLabel: 'Delete portfolio', danger: true });
+        if (!ok) return;
+        try {
+          await del('/api/portfolios/' + encodeURIComponent(p.id));
+          await store.refreshPortfolios();
+          toast(`Deleted "${p.name}".`, 'good');
+          edit(store.activeId);
+        } catch (e) { toast(errorMessage(e), 'bad', 8000); }
+      },
+    });
+    const ledgerLink = h('a', { href: '#/performance/ledger', text: 'Open the ledger on the Performance page' });
+    ledgerLink.addEventListener('click', () => { if (p.id !== store.activeId) store.setActive(p.id); });
+    const form = h('form', { class: 'card', novalidate: true, 'aria-labelledby': 'pf-title' },
+      h('div', { class: 'card-head' }, h('div', null,
+        h('h2', { class: 'card-title', id: 'pf-title', text: 'Edit portfolio' }),
+        h('p', { class: 'card-sub', text: `Last saved ${F.dateTime(p.updated_at)}` }),
+        ds.synthetic ? h('div', { class: 'mt-8' }, syntheticBadge()) : null)),
+      h('div', { class: 'form-grid two' }, nameF.el, dsF.el),
+      h('div', { class: 'mt-16' }, callout('info', 'Holdings come from the transaction ledger',
+        h('p', null, `This portfolio keeps a ledger of ${F.plural(p.transactions.length, 'transaction')}. Its holdings and cash are what replaying it leaves, so they change only through the ledger. `, ledgerLink, '.'))),
+      h('div', { class: 'mt-16' }, table([
+        { key: 'symbol', label: 'Symbol', cls: 'nowrap', render: (r) => h('b', { text: r.symbol }) },
+        { key: 'shares', label: 'Shares', num: true, render: (r) => F.numFlex(r.shares, 4) },
+        { key: 'price', label: 'Last close', num: true, render: (r) => F.price(r.price) },
+        { key: 'value', label: 'Value', num: true, render: (r) => F.money(r.value) },
+      ], rows, { compact: true, caption: 'Holdings, read-only', empty: 'No shares held: the ledger has sold everything.' })),
+      h('div', { class: 'mt-16 inset' }, h('div', { class: 'row-between' },
+        h('div', null, h('div', { class: 'stat-label', text: 'Total value' }), h('div', { class: 'stat-value', text: F.money(p.value) })),
+        h('div', { class: 'fine', style: { textAlign: 'right' } }, `Cash ${F.money(p.cash)}`, h('br'), `Prices as of ${F.date(ds.dates[ds.dates.length - 1])}`))),
+      formErr,
+      h('div', { class: 'form-actions' }, saveBtn, activeBtn, h('span', { style: { flex: 1 } }), delBtn));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      clear(formErr);
+      if (!validateAll([nameF])) return;
+      await busy(saveBtn, async () => {
+        try {
+          const saved = await put('/api/portfolios/' + encodeURIComponent(p.id), { name: nameF.value(), dataset: dsF.value() });
+          await store.refreshPortfolios();
+          toast(`Saved "${saved.name}".`, 'good');
+          edit(saved.id);
+        } catch (err) {
+          formErr.appendChild(h('div', { class: 'mt-16' }, callout('bad', 'The portfolio was not saved', h('p', { text: errorMessage(err) }))));
+        }
+      });
+    });
+    return form;
   }
 
   function buildForm(p, ds0) {

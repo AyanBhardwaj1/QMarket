@@ -10,6 +10,7 @@ import { initPalette } from './palette.js';
 const ROUTES = {
   '': { title: 'Overview', load: () => import('./views/overview.js') },
   data: { title: 'Data and portfolios', load: () => import('./views/data.js') },
+  performance: { title: 'Performance', load: () => import('./views/performance.js') },
   risk: { title: 'Portfolio risk', load: () => import('./views/risk.js') },
   regimes: { title: 'Market regimes', load: () => import('./views/regimes.js') },
   optimize: { title: 'Optimiser', load: () => import('./views/optimize.js') },

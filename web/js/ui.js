@@ -97,6 +97,7 @@ const ICONS = {
   file: 'M7 3.5h7l4 4v13H7zM14 3.5v4h4',
   wifiOff: 'M3 3l18 18M8.5 16.5a5 5 0 017 0M5 12.5a10 10 0 015-2.7M19 12.5a10 10 0 00-3-2M12 20v.1',
   chart: 'M4 19.5h16M6 16l4-5 3.5 3 5-7',
+  ledger: 'M6 3.5h12v17H6zM9 8h6M9 12h6M9 16h3',
 };
 export function icon(name, cls) {
   const s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', class: cls, focusable: 'false' });
