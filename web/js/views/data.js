@@ -10,6 +10,7 @@ import { lineChart } from '../charts.js';
 import { lastPrices, ASSET_CLASS_LABELS } from '../store.js';
 import * as F from '../fmt.js';
 import { sectionHead } from './common.js';
+import { backupSection } from './backup.js';
 
 const MAX_FILE_MB = 25;
 let cleanup = [];
@@ -26,7 +27,7 @@ export async function mount(page, ctx) {
   const pfSection = h('section', { class: 'section', id: 'portfolios', style: { marginTop: 0 } });
   const dsSection = h('section', { class: 'section', id: 'datasets' });
   const importSection = h('section', { class: 'section', id: 'import' });
-  page.append(pfSection, dsSection, importSection);
+  page.append(pfSection, dsSection, importSection, backupSection());
 
   const editor = portfolioEditor(ctx);
   pfSection.append(sectionHead('Portfolios', 'Holdings are share counts priced at the latest close of their dataset. The active portfolio is used across the app.'), editor.el);
@@ -77,6 +78,22 @@ export async function mount(page, ctx) {
 
   preview.show(store.activeDatasetId());
   if (ctx.params[0] === 'new') editor.newFor(store.activeDatasetId());
+  if (ctx.params[0] === 'backup') anchorTo(page, page.querySelector('#backup'));
+}
+
+// Keeps a deep-linked section in view while the content above it loads, for
+// up to two seconds or until the user scrolls, clicks or types.
+function anchorTo(page, el) {
+  if (!el) return;
+  const go = () => el.scrollIntoView({ block: 'start' });
+  const ro = new ResizeObserver(go);
+  const kinds = ['wheel', 'touchstart', 'keydown', 'pointerdown'];
+  const stop = () => { ro.disconnect(); kinds.forEach((k) => removeEventListener(k, stop, true)); };
+  kinds.forEach((k) => addEventListener(k, stop, { capture: true, passive: true }));
+  ro.observe(page);
+  setTimeout(stop, 2000);
+  cleanup.push(stop);
+  requestAnimationFrame(go);
 }
 
 /* ------------------------------------------------------------------ portfolio editor */

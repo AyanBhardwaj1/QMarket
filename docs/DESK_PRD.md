@@ -440,3 +440,43 @@ nobody can retry a good moment until the result is lucky.
   Desk (its `/api/health` says so), a second launch does not fail. It opens the browser on the
   running instance when `--open` is given, and exits successfully. When the port belongs to
   another program, the Desk picks a free port, unless `--port` was given explicitly.
+* **One Desk per workspace.** A Desk holds an advisory lock on its workspace folder while it
+  runs. A second Desk on another port that names the same folder stops with a message naming
+  the process that holds it.
+
+### 6.6 Backups
+
+**Job.** "My portfolios and ledgers took hours to enter. Let me keep a copy, move it to another
+computer, and get it back if something goes wrong."
+
+**Model.** A backup is the workspace folder as one plain tar file, so it outlives the
+application: any tar program can open it, and its first entry is a manifest with each file's
+size and SHA-256. Nothing is written until the whole file has been checked: structure,
+checksums, safe paths, the manifest against the contents, and that each file is valid JSON.
+A restore never replaces files under a running Desk. It is staged, then applied at the next
+start before anything reads the workspace. The replaced workspace is moved aside, never
+deleted, and an interruption at any point is completed by the next start.
+
+**Interface.**
+* The Data page has a "Back up and restore" section. It offers a download button and a file
+  chooser that checks the chosen file, confirms, and stages it.
+* While a restore is waiting, a notice says so and offers to cancel. After a restart, a notice
+  says which backup the workspace now is and where the replaced one was kept.
+* The command palette offers "Download a backup of the workspace" and "Restore a backup".
+* `qmarket_desk --backup FILE` and `--restore FILE` do the same from a terminal.
+
+**Acceptance.**
+* A backup reads back byte for byte. The same workspace at the same time gives the same file.
+* Every corrupted, truncated, foreign or unsafe archive is refused with a message that names
+  the problem:
+  * a changed byte;
+  * a link, device or path outside the backup;
+  * a file missing from the manifest or not listed in it;
+  * a file that is not JSON;
+  * a compressed file.
+* An archive that GNU tar, macOS tar or Python's `tarfile` repacks, in any of their formats,
+  restores.
+* A restore interrupted at any step finishes on the next start with the same kept folder. The
+  three most recent replaced workspaces are kept.
+* A cross-site page cannot trigger a restore: the request is JSON, under the same Origin and
+  content-type rules as every other change.

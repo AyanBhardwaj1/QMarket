@@ -45,6 +45,12 @@ export function initPalette({ navigate, setTheme, effectiveTheme }) {
     out.push({ kind: 'Action', label: 'Follow the system theme', keywords: 'theme appearance mode auto', run: () => setTheme('system') });
     out.push({ kind: 'Action', label: 'Import a price history (CSV)', keywords: 'data upload csv dataset', run: () => navigate('#/data') });
     out.push({ kind: 'Action', label: 'Start an Arena session', keywords: 'trade game market play', run: () => navigate('#/arena') });
+    out.push({ kind: 'Action', label: 'Record a transaction', keywords: 'ledger buy sell deposit dividend trade', run: () => navigate('#/performance/ledger') });
+    out.push({
+      kind: 'Action', label: 'Download a backup of the workspace', keywords: 'backup export save archive tar',
+      run: () => { const a = document.createElement('a'); a.href = '/api/backup'; a.download = ''; document.body.appendChild(a); a.click(); a.remove(); },
+    });
+    out.push({ kind: 'Action', label: 'Restore a backup', keywords: 'backup import restore archive tar', run: () => navigate('#/data/backup') });
     return out;
   }
 

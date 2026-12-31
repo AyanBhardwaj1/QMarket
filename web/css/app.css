@@ -603,6 +603,7 @@ dialog.modal.palette-dialog { width: min(640px, calc(100vw - 24px)); margin-top:
 .dropzone svg { width: 32px; height: 32px; fill: none; stroke: var(--text-3); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .dropzone .dz-title { font-weight: 650; }
 .file-name { font-weight: 600; overflow-wrap: anywhere; }
+.path-text { overflow-wrap: anywhere; }
 .holding-row { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr) 44px; gap: 8px; align-items: end; }
 .holding-row .holding-value { min-height: 44px; display: flex; flex-direction: column; justify-content: center; align-items: flex-end; font-size: 14px; }
 .holding-row .holding-value small { font-size: 12px; color: var(--text-3); }

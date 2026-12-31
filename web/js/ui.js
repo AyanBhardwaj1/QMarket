@@ -83,6 +83,7 @@ const ICONS = {
   plus: 'M12 6v12M6 12h12',
   trash: 'M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12',
   upload: 'M12 16V5M7.5 9.5L12 5l4.5 4.5M5 19h14',
+  download: 'M12 5v11M7.5 11.5L12 16l4.5-4.5M5 19h14',
   arrowRight: 'M5 12h14M13 6l6 6-6 6',
   arrowLeft: 'M19 12H5M11 6l-6 6 6 6',
   play: 'M8 5.5v13l10-6.5-10-6.5z',
