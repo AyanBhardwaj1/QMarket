@@ -33,6 +33,13 @@ struct PairsConfig {
   double beta_noise = -1.0;
   double obs_var = -1.0;
   double alpha_noise = 0.0;  // 0 keeps the intercept static
+  // Filter log prices instead of prices. The hedge ratio is then an
+  // elasticity, and the position holds 1$ of y against beta $ of x; with
+  // prices it holds 1 share of y against beta shares of x. Pairs whose
+  // relationship is multiplicative (most equity pairs) need log prices: in
+  // price units their true hedge ratio drifts with the price level, and a
+  // random-walk beta then absorbs the spread.
+  bool log_prices = false;
   double entry_z = 1.0;
   double exit_z = 0.25;
   double stop_z = 6.0;       // hard stop when |z| explodes (relationship break)

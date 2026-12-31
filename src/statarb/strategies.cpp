@@ -12,10 +12,23 @@
 
 namespace qm::statarb {
 
-PairsResult run_kalman_pairs(const Vector& y, const Vector& x, const PairsConfig& cfg) {
-  const std::size_t T = y.size();
-  if (x.size() != T) throw std::invalid_argument("run_kalman_pairs: size mismatch");
+PairsResult run_kalman_pairs(const Vector& py, const Vector& px, const PairsConfig& cfg) {
+  const std::size_t T = py.size();
+  if (px.size() != T) throw std::invalid_argument("run_kalman_pairs: size mismatch");
   if (T < cfg.calibration + 10) throw std::invalid_argument("run_kalman_pairs: series too short");
+  // y and x are the series the model is fitted to; py and px are the prices traded.
+  Vector ly, lx;
+  if (cfg.log_prices) {
+    ly.resize(T);
+    lx.resize(T);
+    for (std::size_t t = 0; t < T; ++t) {
+      if (!(py[t] > 0.0) || !(px[t] > 0.0)) throw std::invalid_argument("run_kalman_pairs: log_prices needs positive prices");
+      ly[t] = std::log(py[t]);
+      lx[t] = std::log(px[t]);
+    }
+  }
+  const Vector& y = cfg.log_prices ? ly : py;
+  const Vector& x = cfg.log_prices ? lx : px;
   PairsResult res;
   const std::size_t w = std::max<std::size_t>(cfg.calibration, 60);
   const Vector yc(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(w));
@@ -81,16 +94,19 @@ PairsResult run_kalman_pairs(const Vector& y, const Vector& x, const PairsConfig
     }
     if (pos != prev && pos != 0.0) ++res.n_trades;
     res.position[t] = pos;
-    // Dollar weights: long 1 share of y vs short beta shares of x, normalised to unit gross.
+    // Dollar weights normalised to unit gross: long 1 share of y vs short beta
+    // shares of x (prices), or 1$ of y vs beta $ of x (log prices).
     const double b = res.beta[t];
-    const double gross = y[t] + std::fabs(b) * x[t];
-    res.weights(t, 0) = pos * y[t] / gross;
-    res.weights(t, 1) = -pos * b * x[t] / gross;
+    const double dy = cfg.log_prices ? 1.0 : py[t];
+    const double dx = cfg.log_prices ? b : b * px[t];
+    const double gross = dy + std::fabs(dx);
+    res.weights(t, 0) = pos * dy / gross;
+    res.weights(t, 1) = -pos * dx / gross;
   }
   Matrix R(T, 2);
   for (std::size_t t = 1; t < T; ++t) {
-    R(t, 0) = y[t] / y[t - 1] - 1.0;
-    R(t, 1) = x[t] / x[t - 1] - 1.0;
+    R(t, 0) = py[t] / py[t - 1] - 1.0;
+    R(t, 1) = px[t] / px[t - 1] - 1.0;
   }
   res.backtest = backtest_weights(R, res.weights, cfg.cost_bps);
   return res;

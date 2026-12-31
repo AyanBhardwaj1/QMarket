@@ -79,6 +79,40 @@ TEST_CASE("statarb/kalman-pairs: latent-spread model is profitable with drifting
   CHECK(stats::sharpe_ratio(run_kalman_pairs(p.y, p.x, innov).backtest.returns) < 0.5);
 }
 
+TEST_CASE("statarb/kalman-pairs: log prices recover a multiplicative spread and hedge in dollars") {
+  // log y = 0.2 + 1.5 log x + u, u AR(1) with a 5-day half-life: linear in
+  // log prices, so the elasticity and the spread are what the filter should find.
+  const std::size_t T = 1500;
+  Rng rng(11), noise(12);
+  const double phi = std::exp(-std::log(2.0) / 5.0);
+  Vector x(T), y(T);
+  double lx = std::log(50.0), u = 0.0;
+  for (std::size_t t = 0; t < T; ++t) {
+    if (t) lx += 0.0002 + 0.015 * rng.normal();
+    u = phi * u + 0.01 * noise.normal();
+    x[t] = std::exp(lx);
+    y[t] = std::exp(0.2 + 1.5 * lx + u);
+  }
+  PairsConfig cfg;
+  cfg.log_prices = true;
+  cfg.entry_z = 2.0;
+  cfg.exit_z = 0.5;
+  cfg.stop_z = 4.0;
+  const PairsResult r = run_kalman_pairs(y, x, cfg);
+  CHECK_NEAR(r.spread_model.phi, phi, 0.03);
+  CHECK_NEAR(r.spread_model.spread_sd(), 0.01 / std::sqrt(1.0 - phi * phi), 0.004);
+  CHECK_NEAR(r.beta[T - 1], 1.5, 0.05);
+  CHECK(r.n_trades >= 10);
+  const Vector oos(r.backtest.returns.begin() + static_cast<std::ptrdiff_t>(cfg.calibration), r.backtest.returns.end());
+  CHECK(stats::sharpe_ratio(oos, 252.0) > 1.0);
+  // Dollar weights: 1$ of y against beta $ of x, unit gross.
+  for (std::size_t t = cfg.calibration; t < T; ++t) {
+    if (r.position[t] == 0.0) continue;
+    CHECK_NEAR(std::fabs(r.weights(t, 0)) + std::fabs(r.weights(t, 1)), 1.0, 1e-12);
+    CHECK_NEAR(-r.weights(t, 1) / r.weights(t, 0), r.beta[t], 1e-12);
+  }
+}
+
 TEST_CASE("statarb/kalman-pairs: transaction costs reduce performance monotonically") {
   Rng rng(5);
   PairSpec spec;
