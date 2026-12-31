@@ -34,11 +34,95 @@ the same way.
 ## Meta
 
 ### `GET /api/health`
-`{"ok": true, "app": "qmarket-desk", "version": "0.1.0", "uptime_s": 12.3, "data_dir": "/home/u/.qmarket"}`
+`{"ok": true, "app": "qmarket-desk", "version": "0.1.0", "uptime_s": 12.3, "data_dir": "/home/u/.qmarket", "restored": null}`
 
 `app` identifies the server. Before binding, a new launch probes the port. If a QMarket Desk on
 the same workspace answers, the new launch opens it (with `--open`) and exits. If another
-program holds the default port, the new launch binds a free one instead.
+program holds the default port, the new launch binds a free one instead. A Desk also holds an
+advisory lock on `<workspace>/.desk.lock` while it runs, so a second Desk on another port cannot
+open the same workspace: it exits with a message naming the process that holds it.
+
+`restored` is null, or what this process restored at startup, as in
+[`GET /api/backup/pending`](#get-apibackuppending).
+
+## Backups
+
+A backup is the whole workspace as one POSIX tar archive, readable by any tar program:
+`qmarket-backup/manifest.json` first, then every workspace file under `qmarket-backup/`. The
+manifest names the format and lists each file's path, size and SHA-256:
+
+```json
+{"format": "qmarket-backup", "version": 1, "desk_version": "0.1.0", "created_at": "2026-01-01T09:30:00Z",
+ "files": [{"path": "portfolios/a4c717b0.json", "size": 915, "sha256": "9f2c…"}, ...]}
+```
+
+A backup holds the workspace's `.json` files, with no links followed. It leaves out every name
+that starts with `.`, so temporary files, a staged restore and replaced workspaces are never
+included. The services write each file by atomic rename, so a backup taken while the Desk runs
+holds a complete version of every file.
+
+Restoring checks the whole archive before anything is written, and refuses it with a 422 naming
+the first problem:
+* **Structure.** Header checksums; sizes against the archive's length; only regular files and
+  folders (no links, devices, sparse files or GNU long-name entries); no entry twice; at most
+  20,000 files.
+* **Paths.** Relative paths, at most 8 deep, built from `[A-Za-z0-9._-]` with no component that
+  starts with `.`.
+* **Manifest.** It lists exactly the files present, with the right sizes and digests.
+* **Content.** Every file parses as JSON.
+
+Pax extended headers (from `tar --format=pax` and macOS tar) are read for a path and otherwise
+ignored, and macOS `._` metadata files are skipped. The files may also sit at the archive's top
+level, as when the folder's contents are archived again. So a backup that was unpacked and
+repacked by GNU tar, macOS tar or Python's `tarfile`, in any of their formats, still restores.
+Compressed files (gzip, bzip2, xz, zstd, zip) are refused with a message to decompress them first.
+
+A restore takes effect at the next start, so no file is replaced while a Desk runs:
+1. The checked files are written to `<workspace>/.restore-pending/`, and the marker `.ready`
+   last.
+2. At startup, before any service reads the workspace, the Desk does the following:
+   * names a folder `.before-restore-<UTC time>` (in the marker `.phase1`);
+   * moves the current workspace into it;
+   * writes `.phase2`;
+   * moves the backup into place;
+   * removes the staging folder.
+
+   After an interruption at any step, the next start resumes from that step with the same folder.
+   A staging folder without `.ready` is an upload that never finished, and is discarded. The
+   three most recent replaced workspaces are kept.
+
+The same is available from the command line:
+* `qmarket_desk --backup FILE` writes a backup of the workspace and exits. It is safe while a
+  Desk runs.
+* `qmarket_desk --restore FILE` checks FILE and stages it. When no Desk runs on the workspace it
+  then starts, restoring first. When one does, it says so; the restore happens when that Desk
+  is restarted.
+
+### `GET /api/backup`
+The archive, as `application/x-tar` with
+`Content-Disposition: attachment; filename="qmarket-backup-20260101T093000Z.tar"`.
+
+### `POST /api/backup/restore`
+`{"archive": "<the backup file, base64>"}`. The body is JSON like every other request, which
+keeps the rule that a cross-site form cannot post to the Desk. Requests are limited to 48 MiB,
+so an archive of up to about 36 MiB can be restored this way; larger ones use `--restore`.
+Returns 202:
+
+```json
+{"staged": {"created_at": "2026-01-01T09:30:00Z", "desk_version": "0.1.0", "files": 12, "bytes": 40211},
+ "restart_required": true}
+```
+
+A restore already staged is replaced. Errors: 400 if `archive` is missing or not canonical
+base64; 422 if the archive fails a check above.
+
+### `GET /api/backup/pending`
+`{"pending": <summary or null>, "restored": <null or {"backup": <summary>, "previous": ".before-restore-20260101T093512Z"}>}`.
+`pending` describes a staged restore; `restored` describes the one this process applied at
+startup. `previous` is the folder, inside the workspace, that holds the replaced files.
+
+### `DELETE /api/backup/pending`
+Discards the staged restore. 204; 404 if none is staged.
 
 ## Datasets
 

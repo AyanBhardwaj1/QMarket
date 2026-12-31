@@ -8,6 +8,8 @@
 //   qmarket_desk                      serve on http://127.0.0.1:8740
 //   qmarket_desk --port 0 --open      ephemeral port, open the browser
 //   qmarket_desk --check              self-test every service and exit
+//   qmarket_desk --backup FILE        write a backup of the workspace and exit
+//   qmarket_desk --restore FILE       restore a backup, then start
 //
 // Launching it again while it runs is safe: when the port already belongs to
 // a QMarket Desk on the same workspace, the second launch opens the browser on
@@ -17,6 +19,8 @@
 // See docs/DESK_PRD.md for the product and docs/DESK_API.md for the API.
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -28,6 +32,8 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -38,6 +44,7 @@
 #include <vector>
 
 #include "qm/app/api.hpp"
+#include "qm/app/backup.hpp"
 #include "qm/app/arena.hpp"
 #include "qm/app/workspace.hpp"
 #include "qm/net/assets.hpp"
@@ -65,6 +72,8 @@ struct Options {
   bool open_browser = false;
   bool verbose = false;
   bool check = false;
+  fs::path backup_out;          // --backup FILE
+  fs::path restore_in;          // --restore FILE
   bool port_given = false;      // --port on the command line: never move to another port
   bool data_dir_given = false;  // --data-dir on the command line
 };
@@ -83,6 +92,10 @@ struct Options {
                "                    already running, open that one and exit\n"
                "  --verbose         log every request\n"
                "  --check           start, exercise every service over HTTP, report and exit\n"
+               "  --backup FILE     write a backup of the workspace to FILE (a tar archive) and exit;\n"
+               "                    safe while the Desk runs\n"
+               "  --restore FILE    check FILE and restore it before starting; the current workspace\n"
+               "                    is kept in a .before-restore-<time> folder inside it\n"
                "  --version, --help\n",
                qm::app::kDeskVersion);
   std::exit(code);
@@ -114,6 +127,8 @@ Options parse_args(int argc, char** argv) {
       else if (a == "--open") o.open_browser = true;
       else if (a == "--verbose") o.verbose = true;
       else if (a == "--check") o.check = true;
+      else if (a == "--backup") o.backup_out = need(i);
+      else if (a == "--restore") o.restore_in = need(i);
       else if (a == "--version") {
         std::printf("qmarket_desk %s\n", qm::app::kDeskVersion);
         std::exit(0);
@@ -242,6 +257,33 @@ bool address_in_use(const std::system_error& e) {
          (e.code().category() == std::generic_category() || e.code().category() == std::system_category());
 }
 
+// Takes <dir>/.desk.lock and records this process in it; -1, with a message,
+// if another Desk holds it. The descriptor stays open for the process's life.
+int lock_workspace(const fs::path& dir) {
+  const fs::path p = dir / ".desk.lock";
+  const int fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    std::fprintf(stderr, "qmarket_desk: cannot open %s: %s\n", p.c_str(), std::strerror(errno));
+    return -1;
+  }
+  if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    char buf[64] = {};
+    const ssize_t n = ::pread(fd, buf, sizeof buf - 1, 0);
+    const long pid = n > 0 ? std::strtol(buf, nullptr, 10) : 0;
+    std::fprintf(stderr,
+                 "qmarket_desk: the workspace %s is in use by another QMarket Desk%s; stop it first, or choose "
+                 "another folder with --data-dir\n",
+                 dir.c_str(), pid > 0 ? (" (process " + std::to_string(pid) + ")").c_str() : "");
+    ::close(fd);
+    return -1;
+  }
+  const std::string me = std::to_string(::getpid()) + "\n";
+  if (::ftruncate(fd, 0) != 0 || ::pwrite(fd, me.data(), me.size(), 0) != static_cast<ssize_t>(me.size())) {
+    // The lock holds regardless; the pid is only for the message above.
+  }
+  return fd;
+}
+
 int run_check(std::uint16_t port, bool have_ui) {
   struct Probe {
     const char* name;
@@ -301,6 +343,23 @@ int run_check(std::uint16_t port, bool have_ui) {
                 ok ? "" : err.c_str());
     failures += ok ? 0 : 1;
   }
+  {
+    // A backup round trip: download the workspace and check it as a restore would.
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string err;
+    std::size_t n = 0;
+    try {
+      const ClientResponse b = http_call(port, "GET", "/api/backup");
+      if (b.status != 200) err = "HTTP " + std::to_string(b.status);
+      else n = qm::app::read_backup(b.body).files.size();
+      if (err.empty() && n == 0) err = "the backup holds no files";
+    } catch (const std::exception& e) {
+      err = e.what();
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("  %-4s %-16s %-24s %8.1f ms  %s\n", err.empty() ? "ok" : "FAIL", "backup", "/api/backup", ms, err.c_str());
+    failures += err.empty() ? 0 : 1;
+  }
   const ClientResponse ui = http_call(port, "GET", "/");
   const bool ui_ok = ui.status == 200 && (!have_ui || ui.body.find("<html") != std::string::npos ||
                                           ui.body.find("<!DOCTYPE") != std::string::npos ||
@@ -308,7 +367,7 @@ int run_check(std::uint16_t port, bool have_ui) {
   std::printf("  %-4s %-16s %-24s %s\n", ui_ok ? "ok" : "FAIL", "interface", "/",
               have_ui ? "embedded" : "not embedded in this build");
   failures += ui_ok ? 0 : 1;
-  std::printf("%s: %d of %zu checks failed\n", failures ? "FAILED" : "PASSED", failures, probes.size() + 1);
+  std::printf("%s: %d of %zu checks failed\n", failures ? "FAILED" : "PASSED", failures, probes.size() + 2);
   return failures ? 1 : 0;
 }
 
@@ -323,6 +382,42 @@ int main(int argc, char** argv) {
     opt.data_dir = fs::temp_directory_path() / ("qmarket-check-" + std::to_string(::getpid()));
   }
 
+  if (!opt.backup_out.empty()) {
+    // Files are written by atomic rename, so this is safe while a Desk runs.
+    try {
+      const std::string tar = qm::app::write_backup(opt.data_dir, std::chrono::system_clock::now());
+      const qm::app::Backup b = qm::app::read_backup(tar);
+      const fs::path tmp = opt.backup_out.string() + ".partial";
+      {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(tar.data(), static_cast<std::streamsize>(tar.size()));
+        if (!out) throw std::runtime_error("cannot write " + tmp.string());
+      }
+      fs::rename(tmp, opt.backup_out);
+      std::printf("backed up %zu files (%zu bytes) from %s\n  to %s\n", b.files.size(), b.bytes(),
+                  opt.data_dir.string().c_str(), opt.backup_out.string().c_str());
+      return 0;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "qmarket_desk: %s\n", e.what());
+      return 1;
+    }
+  }
+  if (!opt.restore_in.empty()) {
+    try {
+      std::ifstream in(opt.restore_in, std::ios::binary);
+      if (!in) throw std::runtime_error("cannot open " + opt.restore_in.string());
+      const std::string tar((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      const qm::app::Backup b = qm::app::read_backup(tar);
+      fs::create_directories(opt.data_dir);
+      qm::app::stage_restore(opt.data_dir, b);
+      std::printf("checked %s: %zu files from a backup of %s\n", opt.restore_in.string().c_str(), b.files.size(),
+                  b.created_at.c_str());
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "qmarket_desk: %s\n", e.what());
+      return 1;
+    }
+  }
+
   // A second launch joins the Desk that already runs, instead of failing on
   // the busy port. Only IPv4 loopback is probed; the bind below still catches
   // everything else.
@@ -335,6 +430,8 @@ int main(int argc, char** argv) {
       const std::string url = "http://127.0.0.1:" + std::to_string(opt.port) + "/";
       std::printf("QMarket Desk is already running\n  interface  %s\n  workspace  %s\n", url.c_str(),
                   owner.data_dir.string().c_str());
+      if (!opt.restore_in.empty())
+        std::printf("  note       the restore is staged: stop the running Desk and start it again to finish\n");
       if (opt.open_browser) open_in_browser(url);
       return 0;
     }
@@ -352,6 +449,16 @@ int main(int argc, char** argv) {
 
   try {
     fs::create_directories(opt.data_dir);
+    // One Desk per workspace, whatever its port: an advisory lock held until
+    // the process ends (the kernel drops it if the process dies).
+    const int lock_fd = lock_workspace(opt.data_dir);
+    if (lock_fd < 0) {
+      if (!opt.restore_in.empty())
+        std::fprintf(stderr, "  the restore is staged and is applied when that Desk is restarted\n");
+      return 1;
+    }
+    // Before any service opens the workspace.
+    const std::optional<qm::app::RestoreResult> restored = qm::app::apply_pending_restore(opt.data_dir);
     qm::app::Workspace workspace(opt.data_dir);
     qm::app::ArenaManager arena(opt.data_dir);
 
@@ -364,6 +471,7 @@ int main(int argc, char** argv) {
       j["version"] = qm::app::kDeskVersion;
       j["uptime_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
       j["data_dir"] = opt.data_dir.string();
+      j["restored"] = restored ? restored->to_json() : Json();
       return HttpResponse::json(j);
     });
     qm::app::register_workspace_routes(router, workspace);
@@ -373,6 +481,7 @@ int main(int argc, char** argv) {
     qm::app::register_options_routes(router);
     qm::app::register_execution_routes(router);
     arena.register_routes(router);
+    qm::app::register_backup_routes(router, opt.data_dir, restored);
 
     qm::net::ServerConfig cfg;
     cfg.host = opt.host;
@@ -380,6 +489,9 @@ int main(int argc, char** argv) {
     cfg.threads = opt.threads;
     cfg.web_root = opt.web_root;
     cfg.assets = qm::net::embedded_web_assets();
+    // CSV imports go up to 32 MiB and backups are restored in one request, as
+    // base64 inside JSON; larger backups use --restore.
+    cfg.max_body_bytes = std::size_t{48} << 20;
     if (opt.verbose) cfg.log = [](std::string_view line) { std::cerr << line << '\n'; };
 
     auto server = std::make_unique<qm::net::HttpServer>(cfg, router);
@@ -419,6 +531,10 @@ int main(int argc, char** argv) {
     std::printf("QMarket Desk %s\n  interface  %s\n  workspace  %s\n", qm::app::kDeskVersion, url.c_str(),
                 opt.data_dir.string().c_str());
     if (!have_ui) std::printf("  note       the interface is not embedded in this build; use --web-root\n");
+    if (restored)
+      std::printf("  restored   a backup of %s (%.0f files); the replaced workspace is in %s\n",
+                  restored->backup.string_or("created_at", "unknown date").c_str(),
+                  restored->backup.number_or("files", 0), (opt.data_dir / restored->previous).string().c_str());
     if (moved_from)
       std::printf("  note       port %d is in use by %s, so the Desk is on port %u\n", moved_from,
                   moved_reason.c_str(), static_cast<unsigned>(server->port()));
