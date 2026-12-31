@@ -293,14 +293,23 @@ Response:
 Pairs are sorted by p-value; `hedge_ratio` is from the OLS of log(a) on log(b).
 
 ### `POST /api/pairs/backtest`
-Request: `{"dataset", "a", "b", "entry_z": 2.0, "exit_z": 0.5, "stop_z": 4.0, "cost_bps": 2, "calibration_days": 500, "n_trials": 66}`.
+Request: `{"dataset", "a", "b", "entry_z": 2.0, "exit_z": 0.5, "stop_z": 4.0, "cost_bps": 2, "calibration_days": 500, "recalibrate_days": 63, "n_trials": 66}`.
 
 Response:
 ```json
-{"stats": {"sharpe", "sortino", "cagr", "ann_vol", "max_drawdown", "trades", "psr", "dsr", "sharpe_ci": [0.3, 1.9]},
+{"a", "b", "y": "HLTH-2", "x": "HLTH-1", "direction_loglik": {"a_on_b": 3001.4, "b_on_a": 3078.9},
+ "stats": {"sharpe", "sortino", "cagr", "ann_vol", "max_drawdown", "trades", "psr", "dsr", "sharpe_ci": [1.41, 2.40],
+           "total_cost", "days"},
  "equity": {"dates", "values"}, "spread_z": {"dates", "values"}, "hedge_ratio": {"dates", "values"},
- "position": {"dates", "values"}, "phi": 0.94, "half_life": 11.2, "notes": []}
+ "position": {"dates", "values"}, "phi": 0.923, "half_life": 8.7, "notes": []}
 ```
+* The spread model is fitted to log prices: `y = α + β_t x + s_t + ε_t`, with β a random walk and s an
+  AR(1). The position holds 1 currency unit of `y` against β units of `x` (`hedge_ratio`), scaled to
+  unit gross exposure; `position` +1 is long `y` and short `x`, and `spread_z` is the spread of `y` over `x`.
+* The model treats `x` as moving on its own. Both directions are fitted on the calibration window
+  only, and the one with the higher joint log-likelihood `log p(y | x) + log p(x)`, with `x` a
+  Gaussian random walk, is used, so the result does not depend on the order of `a` and `b`.
+* Statistics cover the trading period after `calibration_days` only.
 
 ## Execution
 
