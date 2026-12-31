@@ -41,8 +41,8 @@
 // moments are then sums over S/2 blocks, so each split costs O(N S) rather
 // than O(T N). A split and its complement swap the IS and OOS roles of the
 // same two halves, so only the C(S, S/2) / 2 halves that contain the first
-// block are summed, each serving two splits. For S = 16 and N = 200 the whole
-// computation is a few milliseconds.
+// block are summed, each serving two splits. For S = 16, N = 200 and
+// T = 2,393 days the whole computation takes about 40 ms on one core.
 //
 // Splits are reported in a fixed order: for every half A containing the first
 // block, in increasing order of its block bitmask (bit k = block k), the split

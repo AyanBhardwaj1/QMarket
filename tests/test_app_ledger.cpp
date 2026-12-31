@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -639,6 +640,64 @@ TEST_CASE("app/ledger: the example ledger is deterministic and replays") {
   CHECK(r.own.twr_ann.has_value());
   CHECK_EQ(r.replay.realised.size(), 1u);
   for (double c : r.cash) CHECK(c >= 0.0);
+}
+
+TEST_CASE("app/ledger: realised plus unrealised gain does not depend on the lot method") {
+  // The lot method decides only when a gain is realised: realised plus
+  // unrealised gain is the same under all four, and so are the shares and
+  // cash, on the example ledger and on one with many partial sells.
+  const Dataset demo = make_demo_dataset();
+  const auto total_gain = [&](const LedgerReplay& r) {
+    double g = 0.0;
+    for (const RealisedSale& s : r.realised) g += s.gain();
+    for (const Lot& l : r.open_lots) g += l.shares * (demo.last_price(l.asset) - l.cost_per_share);
+    return g;
+  };
+  std::vector<Transaction> busy = example_ledger(demo);
+  // Sell a slice of every open position each quarter, so every method draws on
+  // different lots, with fees and some lots inside the one-year horizon.
+  {
+    const LedgerReplay base = replay_ledger(demo, busy);
+    std::vector<double> held(demo.n_assets(), 0.0);
+    std::vector<Transaction> extra;
+    std::size_t k = 0;
+    for (const std::size_t i : base.order) {
+      const Transaction& t = busy[i];
+      if (!is_trade(t.type)) continue;
+      const std::size_t a = *demo.find(t.symbol);
+      held[a] += t.type == TxType::buy ? t.shares : -t.shares;
+      if (t.type == TxType::buy && ++k % 9 == 0 && held[a] >= 4.0) {
+        Transaction s = t;
+        s.id = "slice-" + std::to_string(k);
+        s.type = TxType::sell;
+        s.shares = std::floor(held[a] / 4.0);
+        s.fee = 1.5;
+        held[a] -= s.shares;
+        extra.push_back(s);
+      }
+    }
+    REQUIRE(extra.size() >= 5u);
+    busy.insert(busy.end(), extra.begin(), extra.end());
+  }
+  const LedgerReplay ref = replay_ledger(demo, busy, LotMethod::fifo);
+  REQUIRE(ref.realised.size() >= 5u);
+  const double busy_gain = total_gain(ref);
+  double realised_ref = 0.0, spread = 0.0;
+  for (const RealisedSale& s : ref.realised) realised_ref += s.gain();
+  for (LotMethod m : {LotMethod::lifo, LotMethod::hifo, LotMethod::average}) {
+    const LedgerReplay r = replay_ledger(demo, busy, m);
+    CHECK_NEAR(total_gain(r), busy_gain, 1e-6 * std::max(1.0, std::fabs(busy_gain)));
+    CHECK_NEAR(r.final_cash, ref.final_cash, 1e-9);
+    for (std::size_t a = 0; a < demo.n_assets(); ++a) CHECK_NEAR(r.shares[a], ref.shares[a], 1e-9);
+    double realised = 0.0;
+    for (const RealisedSale& s : r.realised) realised += s.gain();
+    spread = std::max(spread, std::fabs(realised - realised_ref));
+  }
+  CHECK(spread > 1.0);  // the methods do realise different gains
+  const std::vector<Transaction> example = example_ledger(demo);
+  const double g = total_gain(replay_ledger(demo, example, LotMethod::fifo));
+  for (LotMethod m : {LotMethod::lifo, LotMethod::hifo, LotMethod::average})
+    CHECK_NEAR(total_gain(replay_ledger(demo, example, m)), g, 1e-6 * std::max(1.0, std::fabs(g)));
 }
 
 TEST_CASE("app/ledger: CSV import of transactions") {

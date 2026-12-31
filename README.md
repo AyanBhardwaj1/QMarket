@@ -16,8 +16,14 @@ QMarket has six layers:
 * **Econometrics.** Time-series econometrics and statistical arbitrage.
 * **Risk.** Portfolio risk.
 * **Application.** QMarket Desk (§2) is a local application built on the other five. One
-  executable serves a browser interface for portfolio risk, allocation, goal planning, options,
-  pairs trading, trade execution and a live market-making arena, all on the user's machine.
+  executable serves a browser interface on the user's machine for:
+  * performance accounting from a transaction ledger;
+  * portfolio risk and market regimes;
+  * allocation and goal planning;
+  * options and pairs trading;
+  * rule backtests with overfitting statistics;
+  * trade execution;
+  * a live market-making arena with exact replays.
 
 The rules:
 
@@ -27,8 +33,8 @@ The rules:
   SciPy.
 * **Pinned in tests.** The reference values are fixed in the test suite.
 
-The project has no third-party dependencies. It is about 35,700 lines of C++20 and 6,300 lines
-of browser code, with 237 test cases running about 1.18 million checks. GCC, Clang and
+The project has no third-party dependencies. It is about 47,600 lines of C++20 and 8,700 lines
+of browser code, with 314 test cases running about 1.21 million checks. GCC, Clang and
 AddressSanitizer/UBSan builds all compile with zero warnings under
 `-Wall -Wextra -Wpedantic -Wshadow`.
 
@@ -54,7 +60,11 @@ The central study is market making under adverse selection.
    * [2.2 Tools](#22-tools)
    * [2.3 Research inside the application: which leg is the regressor?](#23-research-inside-the-application-which-leg-is-the-regressor)
    * [2.4 The Arena opponent](#24-the-arena-opponent)
-   * [2.5 Architecture and security](#25-architecture-and-security)
+   * [2.5 Research inside the application: how much of a backtest is luck?](#25-research-inside-the-application-how-much-of-a-backtest-is-luck)
+   * [2.6 Research inside the application: how many regimes?](#26-research-inside-the-application-how-many-regimes)
+   * [2.7 Measuring an investor's own returns](#27-measuring-an-investors-own-returns)
+   * [2.8 Backups](#28-backups)
+   * [2.9 Architecture and security](#29-architecture-and-security)
 3. [Research results](#3-research-results)
    * [3.1 Market making under adverse selection](#31-market-making-under-adverse-selection)
    * [3.2 Empirical properties of the simulated market](#32-empirical-properties-of-the-simulated-market)
@@ -109,7 +119,7 @@ The central study is market making under adverse selection.
 
 | Module | Namespace | Lines | Contents |
 |---|---|---|---|
-| `core` | `qm` | 441 | Integer price/quantity types, xoshiro256** RNG with jump-ahead, object pool, SPSC ring, latency histogram |
+| `core` | `qm` | 571 | Integer price/quantity types, xoshiro256** RNG with jump-ahead, object pool, SPSC ring, latency histogram, SHA-256 |
 | `math` | `qm::math` | 2,049 | Special functions, dense linear algebra, Brent / Newton / golden-section / Nelder–Mead / Levenberg–Marquardt, Sobol′ (1,024 dimensions) |
 | `lob` | `qm::lob` | 651 | L3 order book, hierarchical bitset, flat id map, depth snapshots |
 | `sim` | `qm::sim` | 753 | Multivariate Hawkes simulation, likelihood, EM and goodness of fit; agent-based market |
@@ -118,13 +128,13 @@ The central study is market making under adverse selection.
 | `backtest` | `qm::backtest` | 501 | Event-driven, latency-aware backtester |
 | `pricing` | `qm::pricing` | 1,462 | Black–Scholes/Bachelier, Heston, Monte Carlo and RQMC, American options, SABR, rough Bergomi |
 | `vol` | `qm::vol` | 331 | SVI, SSVI, arbitrage diagnostics, Dupire local volatility |
-| `stats` | `qm::stats` | 1,869 | Descriptive statistics, OLS/HAC, ADF, cointegration, mean reversion, GARCH, Kalman, performance statistics |
-| `statarb` | `qm::statarb` | 547 | Synthetic markets, vectorised backtester, Kalman pairs, Avellaneda–Lee |
+| `stats` | `qm::stats` | 2,947 | Descriptive statistics, OLS/HAC, ADF, cointegration, mean reversion, GARCH, Kalman, performance statistics, Gaussian hidden Markov models, CSCV backtest overfitting |
+| `statarb` | `qm::statarb` | 898 | Synthetic markets, vectorised backtester, Kalman pairs, Avellaneda–Lee, five causal trading rules |
 | `risk` | `qm::risk` | 745 | Covariance estimation, portfolio construction, VaR/ES and backtests |
 | `net` | `qm::net` | 4,863 | HTTP/1.1 and WebSocket server, JSON, router, SHA-1, base64, embedded assets |
-| `app` | `qm::app` | 9,257 | QMarket Desk: workspace, CSV import, demo data, analytics services, arena |
-| tests / apps / bench | | 9,089 / 1,653 / 441 | 237 test cases, 6 research applications and `qmarket_desk`, 3 benchmark suites |
-| `web/` | | 6,290 | The Desk interface: ES modules, CSS and HTML, embedded at build time |
+| `app` | `qm::app` | 15,090 | QMarket Desk: workspace, CSV import, demo data, analytics services, regimes, strategy lab, ledger and performance, backups, arena and its replays |
+| tests / apps / bench | | 13,343 / 1,886 / 441 | 314 test cases, 6 research applications and `qmarket_desk`, 3 benchmark suites |
+| `web/` | | 8,702 | The Desk interface: ES modules, CSS and HTML, embedded at build time |
 
 ---
 
@@ -170,6 +180,8 @@ with a demo universe and a demo portfolio, so every page has data immediately.
 | `--open` | off | Open the interface in the default browser, or the one already running. |
 | `--verbose` | off | Log every request. |
 | `--check` | | Self-test, described below. |
+| `--backup FILE` | | Write a backup of the workspace to FILE and exit; safe while the Desk runs (§2.8). |
+| `--restore FILE` | | Check FILE, stage it, and restore it before starting (§2.8). |
 
 Launching the Desk again while it runs is safe. Before binding, it calls `/api/health` on its
 port.
@@ -180,7 +192,10 @@ port.
   binds a free port instead, unless `--port` was given. In that case it stops with an error
   naming the owner.
 
-A bind that loses a race for the port falls back in the same way. Ctrl+C, `SIGTERM` and
+A bind that loses a race for the port falls back in the same way. A Desk also holds an advisory
+`flock` on `<workspace>/.desk.lock` for as long as it runs, so a second Desk on another port
+cannot open the same workspace. It stops with a message naming the process that holds it, and
+the kernel releases the lock if the holder dies. Ctrl+C, `SIGTERM` and
 `SIGHUP` (closing the terminal) stop the server cleanly, unless hangups were already ignored
 (`nohup`).
 
@@ -196,41 +211,54 @@ libgcc-s1 and libstdc++6. The stripped executable is about 2.3 MB. CI builds bot
 every push and keeps them as workflow artifacts.
 
 `--check` starts the server on a free port with a temporary workspace and calls every
-service over loopback HTTP. It checks the shape of each response and that the embedded
-interface is served, then exits non-zero on any failure. CI runs it on every push:
+service over loopback HTTP. It checks the shape of each response, that a downloaded backup
+passes the restore checks, and that the embedded interface is served, then exits non-zero on
+any failure. CI runs it on every push:
 
 ```
-QMarket Desk 0.1.0 self-test on http://127.0.0.1:42625/
-  ok   health           /api/health                   0.3 ms
-  ok   datasets         /api/datasets                 0.1 ms
-  ok   dataset detail   /api/datasets/demo            4.8 ms
-  ok   portfolios       /api/portfolios               0.4 ms
-  ok   risk             /api/risk                   215.3 ms
-  ok   optimise         /api/optimize                14.0 ms
-  ok   plan             /api/plan                    19.0 ms
-  ok   option price     /api/options/price           15.0 ms
-  ok   option strategy  /api/options/strategy         7.3 ms
-  ok   pairs scan       /api/pairs/scan              75.8 ms
-  ok   execution        /api/execution/plan           0.6 ms
-  ok   arena            /api/arena/sessions          16.5 ms
+QMarket Desk 0.1.0 self-test on http://127.0.0.1:41391/
+  ok   health           /api/health                   0.4 ms
+  ok   datasets         /api/datasets                 0.2 ms
+  ok   dataset detail   /api/datasets/demo            3.5 ms
+  ok   portfolios       /api/portfolios               0.5 ms
+  ok   risk             /api/risk                   218.2 ms
+  ok   optimise         /api/optimize                13.7 ms
+  ok   plan             /api/plan                    19.3 ms
+  ok   option price     /api/options/price           10.9 ms
+  ok   option strategy  /api/options/strategy         7.5 ms
+  ok   pairs scan       /api/pairs/scan              66.0 ms
+  ok   performance      /api/performance              1.5 ms
+  ok   regimes          /api/regimes                 28.2 ms
+  ok   strategy lab     /api/lab/run                 51.1 ms
+  ok   execution        /api/execution/plan           0.4 ms
+  ok   arena            /api/arena/sessions          16.9 ms
   ok   leaderboard      /api/arena/leaderboard        0.2 ms
+  ok   arena history    /api/arena/history            0.2 ms
+  ok   backup           /api/backup                   0.3 ms
   ok   interface        /                        embedded
-PASSED: 0 of 14 checks failed
+PASSED: 0 of 19 checks failed
 ```
 
 ### 2.2 Tools
 
 | Tool | What it answers | Methods |
 |---|---|---|
-| Data and portfolios | Bring in prices; record holdings | CSV import in wide, long or OHLCV layout, with the layout, separator and date format detected per file. Dates are inner-joined across symbols, and suspicious moves produce warnings. Portfolios are kept as shares plus cash, or as weights. |
+| Data and portfolios | Bring in prices; record holdings; keep a copy | CSV import in wide, long or OHLCV layout, with the layout, separator and date format detected per file. Dates are inner-joined across symbols, and suspicious moves produce warnings. Portfolios are kept as shares plus cash, as weights, or as a transaction ledger. The whole workspace can be backed up to one checked tar file and restored from it (§2.8). |
+| Performance | What have the holdings earned, what has the investor's own money earned, and what gains have the sales realised? | A dated ledger of deposits, withdrawals, buys, sells, dividends and fees, replayed into holdings and cash. Time-weighted return chains daily returns; money-weighted return is an XIRR (Brent's method); months and years use Modified Dietz. A benchmark account receives the same flows. Realised and unrealised gains are computed by tax lot under FIFO, LIFO, highest cost first and average cost, split into short and long term. A rebalancer works to tolerance bands with minimum trades, whole shares, costs and lot-aware sells (§2.7). |
 | Portfolio risk | How much could this portfolio lose, and which model should be trusted? | VaR and expected shortfall from historical simulation, Gaussian, Cornish–Fisher, and filtered historical simulation on GARCH(1,1) and GJR-GARCH(1,1). Each model is backtested over a rolling 500-day window with the Kupiec and Christoffersen tests; the recommended model is the cheapest one that passes. Also: sample, Ledoit–Wolf, constant-correlation Ledoit–Wolf or random-matrix-denoised covariance; Euler risk contributions; drawdown, rolling volatility, the worst days and months; user-defined shock scenarios; a next-day GARCH volatility forecast with its half-life. |
+| Market regimes | Is the market calm or turbulent now, and how long do such spells last? | A Gaussian hidden Markov model of daily returns, with 1 to 3 states fitted by Baum–Welch EM from several starts. The number of states is chosen by BIC among models whose states persist. The output gives each regime's volatility, expected duration and VaR, the current regime from filtered probabilities only, tomorrow's regime mix and its 99% VaR, and the Viterbi path (§2.6). |
 | Optimiser | What allocation, and what trades get there? | Equal weight, inverse volatility, minimum variance (unconstrained and long-only), equal risk contribution, hierarchical risk parity and maximum diversification, with a weight cap. Each method gets a walk-forward backtest after costs, a probabilistic Sharpe ratio, effective number of assets, and the trade list from current holdings. |
 | Goal planner | Will the savings plan reach the target, and how much can be withdrawn? | Monte Carlo with up to 50,000 paths. Monthly returns come from a stationary block bootstrap of the portfolio's own history, or from a Student-t model. The plan covers contribution growth, inflation, monthly fees and inflation-indexed withdrawals. Outputs are fan charts in nominal and real terms, the probabilities of reaching the target and of running out, and the fee drag. The withdrawal that survives 90% of paths is exact rather than searched: before depletion, wealth on each path is affine in the withdrawal. |
 | Options lab | What is this option or spread worth, and what can it make or lose? | Black–Scholes and Heston (COS) for European options; American options on a 1,001-step Leisen–Reimer tree, with the early-exercise premium shown. Greeks through vanna and volga, and implied volatility by Brent's method. Multi-leg strategies get payoff at expiry and at a chosen date, breakevens, position Greeks, and chance of profit from 200,000 lognormal or Student-t terminal prices. Smiles are fitted with SVI, with Durrleman's butterfly condition and the implied risk-neutral density. |
 | Pairs scanner | Which pairs really mean-revert, and would trading one have paid? | Engle–Granger tests on every pair, with MacKinnon p-values, a Bonferroni threshold, the expected number of false positives, half-life and Hurst exponent. Then a walk-forward backtest with the latent-spread Kalman model on log prices (§2.3), a stationary-bootstrap Sharpe interval and the deflated Sharpe ratio for the number of pairs scanned. |
+| Strategy lab | Does this trading rule work, or is its best setting only the luckiest? | Five causal rules from the literature (time-series and cross-sectional momentum, moving-average crossover, short-term reversal, volatility targeting), backtested after costs over a grid of up to 200 settings in one common window. Each run reports the probability of backtest overfitting by combinatorially symmetric cross-validation (12,870 splits at 16 blocks), the deflated Sharpe ratio of the best setting, a Sharpe heat map over two parameters, and equal-weight buy and hold (§2.5). |
 | Execution planner | How should a large order be worked, and what will it cost? | The Almgren–Chriss closed-form schedule, with impact parameters calibrated from spread, average daily volume and volatility. It shows expected cost and its standard deviation against TWAP, the efficient frontier over risk aversion, peak participation, and the trade's half-life 1/κ. |
-| Arena | What is it like to make markets against informed flow? | The agent-based simulator of §4.4, run in real time over a WebSocket: Hawkes order flow, informed traders and optional news jumps. The player trades limit, market, IOC and post-only orders with 50 ms latency, maker rebates and taker fees, against a GLFT market-making bot (§2.4). The end-of-session report gives P&L, spread capture, markouts at 1, 5 and 30 seconds, and the fair value the player could not see; a local leaderboard keeps the best sessions. |
+| Arena | What is it like to make markets against informed flow? | The agent-based simulator of §4.4, run in real time over a WebSocket: Hawkes order flow, informed traders and optional news jumps. The player trades limit, market, IOC and post-only orders with 50 ms latency, maker rebates and taker fees, against a GLFT market-making bot (§2.4). The end-of-session report gives P&L, spread capture, markouts at 1, 5 and 30 seconds, and the fair value the player could not see; a local leaderboard keeps the best sessions. Every session can be replayed exactly and taken over from any second (§2.4). |
 | Methods | What does each number mean? | A reference page for every model used: definition, assumptions and the original paper. |
+
+A command palette (Ctrl+K, ⌘K or /) finds any page, portfolio or action by fuzzy search. Every
+page has light and dark themes and works down to a 390-pixel phone screen. An axe-core audit
+of every page, in both themes and at both widths, reports no WCAG 2.1 AA violations.
 
 <p>
 <img src="docs/images/desk-risk.png" width="49%" alt="Portfolio risk: model comparison and backtests">
@@ -256,6 +284,11 @@ best of three):
 | Pairs scan | 66 Engle–Granger tests with MacKinnon p-values | 68 ms |
 | Pairs backtest | two direction fits, walk-forward Kalman, bootstrap interval | 465 ms |
 | Execution plan | closed form, TWAP comparison and a 12-point frontier | 1 ms |
+| Performance | example ledger of 203 transactions over 7.7 years: TWR, XIRR, Modified Dietz, four lot methods | 3 ms |
+| Rebalance | five targets with bands, whole shares and lot-aware sells | 1 ms |
+| Market regimes | 2,519 returns, K = 1, 2, 3, eight EM starts each | 105 ms |
+| Strategy lab | 25 to 54 settings, each backtested, then 12,870 CSCV splits | 43–53 ms |
+| Backup / checked restore | 30 MB workspace of 200 files: archive and SHA-256 / every check | 0.43 s / 0.34 s |
 
 ### 2.3 Research inside the application: which leg is the regressor?
 
@@ -363,7 +396,236 @@ fork is shared, the report's comparison with the original isolates the effect of
 decisions. Forks are never ranked, so a good moment cannot be retried until the result is
 lucky.
 
-### 2.5 Architecture and security
+### 2.5 Research inside the application: how much of a backtest is luck?
+
+The strategy lab exists to answer this question for whoever uses it. Each rule comes from its
+source paper:
+* time-series momentum (Moskowitz, Ooi & Pedersen 2012);
+* the moving-average crossover (Brock, Lakonishok & LeBaron 1992);
+* cross-sectional momentum (Jegadeesh & Titman 1993);
+* short-term reversal (Lehmann 1990; Lo & MacKinlay 1990);
+* volatility targeting (Moreira & Muir 2017).
+
+Each rule has an explicit warm-up, and a test checks that no rule uses a price after the day it
+trades. Every setting in a grid is backtested over the same window, starting after the longest
+warm-up, with costs on every change of weight. Two statistics then ask whether the best setting
+is better than luck:
+
+* **The probability of backtest overfitting** (PBO), by combinatorially symmetric
+  cross-validation (Bailey, Borwein, López de Prado & Zhu 2017). The history is cut into 16
+  blocks. For each of the C(16, 8) = 12,870 ways of choosing half of the blocks as the
+  in-sample period, the setting with the best in-sample Sharpe ratio is ranked out of sample.
+  PBO is the share of splits in which it lands at or below the median. Per-block moments are
+  computed once, so each split costs O(N·S) rather than O(T·N), and a split and its complement
+  share one pass. For 200 settings over 2,393 days, the 12,870 splits take about 40 ms on one
+  core, and the whole run, backtests included, takes 55–76 ms on four.
+* **The deflated Sharpe ratio** (Bailey & López de Prado 2014) of the best setting: the
+  probability that its true Sharpe ratio is positive, measured against the expected maximum of
+  N Sharpe ratios with no skill. The spread of the N observed Sharpe ratios sets that maximum.
+
+On the demo universe (12 synthetic assets, about nine years, 5 bp costs, each rule's default
+grid):
+
+| Rule | Settings | Best Sharpe | Median Sharpe | Buy and hold | PBO | Deflated Sharpe | Slope of OOS on IS | In-sample best loses OOS |
+|---|---|---|---|---|---|---|---|---|
+| Time-series momentum | 32 | 0.23 | −0.07 | 0.23 | 64% | 14% | −0.94 | 72% |
+| Moving-average crossover | 25 | 0.51 | 0.27 | 0.36 | 29% | 84% | −0.98 | 15% |
+| Cross-sectional momentum | 32 | 0.51 | 0.13 | 0.35 | 48% | 54% | −0.69 | 41% |
+| Short-term reversal | 54 | 0.74 | −0.15 | 0.45 | 18% | 1% | −0.41 | 38% |
+| Volatility targeting | 30 | 0.47 | 0.45 | 0.34 | 82% | 91% | −1.00 | 17% |
+
+**The two statistics answer different questions, and they disagree in both directions.**
+
+* **Volatility targeting: PBO 82%, deflated Sharpe 91%.** Its 30 settings are nearly the same
+  strategy: the variance of their Sharpe ratios is 0.0003. Which one wins in-sample is noise,
+  so the ranking does not carry over, and PBO is high. But the deflation is mild, because no
+  setting stands out, and every setting earns about the same Sharpe ratio, above buy and hold.
+  The verdict is that the parameter does not matter, not that the rule is overfit.
+* **Short-term reversal: PBO 18%, deflated Sharpe 1%.** Here the ranking does carry over, but
+  for a mechanical reason. The daily-rebalanced settings turn their capital over up to 221
+  times a year, and after 5 bp a trade their Sharpe ratios fall as low as −2.15. Slower
+  settings survive the costs: across the 54 settings, the rank correlation between Sharpe ratio
+  and turnover is −0.64. That systematic, cost-driven spread gives a cross-setting Sharpe
+  variance of 0.42. The deflated Sharpe ratio reads all of it as luck, so its expected maximum
+  under no skill is 1.49, far above the best observed 0.74. This value of 1.49 was recomputed
+  independently from the response and matches to the third decimal. The formula assumes that
+  trials differ only by sampling noise. When they differ systematically, as here by cost drag,
+  it deflates too much. Whenever the hurdle exceeds the best result, the lab says so in a note,
+  and it names costs when Sharpe ratio and turnover have a rank correlation of −0.5 or less.
+* **Time-series momentum.** Both statistics agree: the best of 32 settings only matches buy and
+  hold, and the in-sample winner loses money out of sample in 72% of splits.
+
+**The degradation slope is close to −1 for every rule, and that is largely built in.** The
+in-sample and out-of-sample halves partition one fixed history. A setting's full-sample mean
+return therefore pins the sum of its two halves, so its out-of-sample half must be worse by as
+much as its in-sample half is better. When all settings have equal full-sample quality, the
+regression of out-of-sample on in-sample Sharpe across splits has a slope of −1. Only real
+differences between settings pull it towards zero. Reversal's −0.41, the shallowest slope, comes
+from its large cost-driven differences. The slope is better read against −1 than against the
++1 of a perfectly persistent edge.
+
+The tests pin:
+* the fast CSCV against a direct enumeration of every split;
+* PBO near ½ on settings of pure noise (the mean over 20 samples) and near 0 with one planted
+  edge;
+* the logit's antisymmetry and its bound of ln N;
+* each rule's signals and positions against hand computations.
+
+### 2.6 Research inside the application: how many regimes?
+
+The regime model is a Gaussian hidden Markov model of daily log returns (Hamilton 1989). It is
+fitted by Baum–Welch EM with Rabiner's scaled forward–backward recursions, from eight starts:
+quantile-based and seeded random. Every start gets 30 iterations, and the three best run on to
+convergence (the em-EM strategy of Biernacki, Celeux & Govaert 2003). A floor on each state's
+variance, 1% of the sample variance, keeps the likelihood bounded. Because the expected
+complete-data log-likelihood is unimodal in each variance, the floored M-step is still the
+exact maximiser, and EM still never decreases the likelihood. The model is chosen by BIC, with
+K² + 2K − 1 free parameters.
+
+BIC alone gets regimes wrong on daily returns. On the demo portfolio (30% TECH-1, 40% BOND-AGG,
+30% GOLD-SPOT; 2,519 returns):
+
+| States | Log-likelihood | Parameters | BIC | Shortest expected spell | Every state persists (a_ii ≥ ½) |
+|---|---|---|---|---|---|
+| 1 | 9,260.3 | 2 | −18,504.9 | | yes |
+| 2 | 9,503.6 | 7 | −18,952.4 | 10.8 days | yes |
+| 3 | 9,536.9 | 14 | **−18,964.2** | 1.5 days | no |
+
+BIC prefers three states by 11.8 points. But the third model's most volatile state lasts 1.5
+days on average: it is a mixture component for the fat tails of daily returns, isolated large
+moves, not a regime anyone could act on. The Desk therefore lets BIC choose only among models
+in which every state persists, a_ii ≥ ½, so each spell lasts at least two days on average. The
+response names the model that BIC alone preferred and the reason it was set aside, and
+`persistent_only: false` turns the rule off.
+
+The chosen two-state model:
+
+| Regime | Volatility (a year) | Mean (a year) | Expected spell | Long-run share | 99% one-day VaR |
+|---|---|---|---|---|---|
+| Calm | 6.8% | 5.4% | 35.8 days | 77% | 0.97% |
+| Turbulent | 15.9% | 6.2% | 10.8 days | 23% | 2.28% |
+
+Turbulent volatility is 2.3 times calm volatility. The regimes are told apart by volatility. The
+means, 5.4% and 6.2% a year, are well within each other's error: the turbulent mean's
+standard error over its 517 days is about 11 points a year. That is usual for daily means.
+
+The "current regime" uses filtered probabilities only, P(state | returns up to today). A test
+checks that appending future data does not change them. Tomorrow's VaR is the 99% quantile of
+the two-component Gaussian mixture implied by today's filtered probabilities and the
+transition matrix: 2.2% on the last day of the sample. The shaded history uses smoothed
+probabilities and the Viterbi path. Both use later data, and the page labels them as a
+historical reading.
+
+The tests pin:
+* recovery of a simulated two-state process;
+* EM's monotone likelihood;
+* the one-state model against the closed-form Gaussian MLE;
+* the forward–backward probabilities and the Viterbi path against brute-force enumeration of
+  every state path;
+* BIC choosing two states for a two-state process and one for noise.
+
+### 2.7 Measuring an investor's own returns
+
+A portfolio can be kept as a dated ledger instead of a list of holdings. Replaying the ledger
+in date order gives the holdings and cash on every day. A sale of more shares than are held is
+refused, and so is cash below zero at a close, since the Desk models no margin. Imports from
+broker CSV files are all or nothing, and each refusal names its line.
+
+Two returns answer two different questions, and the page shows both:
+
+* **Time-weighted return** (TWR). It chains daily returns, with flows at the start or the end
+  of the day, so the size and timing of deposits and withdrawals do not move it. It measures
+  the investments, and is what a fund or benchmark is compared on (GIPS). A test varies the
+  size and timing of flows under uniform price moves and checks that TWR does not change.
+* **Money-weighted return** (MWR). It is the XIRR of the investor's own cash flows: the single
+  annual rate, on an actual/365 basis, that discounts every deposit, withdrawal and the final
+  value to zero. It is found by a scan for sign changes, each refined by Brent's method (§4.11).
+  It measures the investor's money, so it rewards adding money before a rise. Months and years
+  use Modified Dietz (Dietz 1968), which weights each flow by the fraction of the period it
+  was invested.
+
+The example ledger runs from 2018 to 2025 with 203 transactions:
+* 92 monthly deposits and 95 purchases;
+* 7 dividends and 7 account fees;
+* one withdrawal and one sale.
+
+It turns 75,250 of net deposits into 89,392.
+
+| | Holdings (TWR) | Own money (MWR) |
+|---|---|---|
+| Example ledger | 2.14% a year | 3.95% a year |
+| Equal-weight benchmark fed the same flows | 2.54% a year | 5.88% a year |
+
+The money-weighted return is the higher of the two because 63% of the deposits arrived after the
+April 2018 peak, at lower prices. An independent Python XIRR over the same 94 cash flows gives
+3.9537%, matching to the sixth decimal. The test suite pins the XIRR against the worked example
+of the spreadsheet function, 37.3362535%, to 10⁻⁸.
+
+**Tax lots.** The one sale realises a different gain under each lot method, but realised plus
+unrealised gain is the same under all four, 12,955.96, because the method only moves gain
+between now and later:
+
+| Lot method | Realised (all long term) | Unrealised |
+|---|---|---|
+| First in, first out | −1,276.17 | +14,232.13 |
+| Last in, first out | +917.35 | +12,038.61 |
+| Highest cost first | −1,276.17 | +14,232.13 |
+| Average cost | −40.35 | +12,996.31 |
+
+FIFO and HIFO agree here because the earliest TECH-1 lots were also the most expensive; the
+tests separate the two on hand-built ledgers. Rebalancing the example to new targets takes 5
+trades and 27.9% turnover, with every weight within 1.0 point of its target. Drawing the sales
+from the highest-cost lots realises an estimated gain of 539, against 2,192 under FIFO. The
+lot-aware option, which picks the lots with the least gain, gives the same 539 here.
+
+### 2.8 Backups
+
+A backup is the whole workspace as one POSIX ustar archive, readable by any tar program. Its
+first entry is a manifest with each file's size and its SHA-256, computed by the project's own
+FIPS 180-4 implementation and pinned to the standard's test vectors. The services write every
+file by atomic rename, so a backup taken while the Desk runs holds a complete version of each
+file. The Desk writes the archive deterministically: the same workspace at the same time gives
+the same bytes.
+
+Restoring trusts nothing in the file. Before anything is written, the reader checks:
+* every header checksum;
+* sizes against the archive's length;
+* entry types: regular files and folders only, so no links, devices, sparse files or GNU
+  long-name entries;
+* safe relative paths;
+* no entry twice;
+* the manifest against the files actually present;
+* that every file parses as JSON.
+
+A pax extended header may set the next entry's path. Its other records, such as times and
+extended attributes, are ignored, and records that would change a size or a link are refused.
+macOS `._` metadata files are skipped. As a one-off interoperability check, Desk backups were
+unpacked and repacked in every format: by GNU tar (ustar, gnu, pax, and posix with xattrs), by
+Python's `tarfile` (ustar, gnu and pax), and from inside the folder. The reader accepted every
+repacked archive. A gzip, bzip2, xz, zstd or zip file is named as such rather than called
+damaged.
+
+A restore never replaces files under a running Desk. It is staged, then applied at the next
+start before any service reads the workspace:
+1. the checked files go to `.restore-pending/`, with a `.ready` marker written last;
+2. at startup, a kept folder `.before-restore-<UTC time>` is named in a `.phase1` marker;
+3. the current workspace moves into that folder;
+4. `.phase2` is written, and the backup moves into place.
+
+If the process is killed at any step, the next start resumes from that step with the same
+kept folder. The tests simulate an interruption at each step. A staging folder without
+`.ready` is an upload that never finished, and is discarded. The three most recent replaced
+workspaces are kept. The kept-folder names always sort after existing ones, even for several
+restores in one second, so that pruning removes the oldest. A test caught the first version
+reusing a freed name and pruning the newest.
+
+From the interface, the upload is base64 inside a JSON body. That keeps the rule that a
+cross-site form cannot post to the Desk, at the cost of a third more bytes. Backups over about
+36 MB use `qmarket_desk --restore`. A 30 MB workspace backs up in 0.43 s and is checked in
+0.34 s. The checks are mostly SHA-256 at 250 MB/s in portable C++ and JSON parsing at
+270 MB/s.
+
+### 2.9 Architecture and security
 
 ```
  browser (ES modules, SVG charts)            scripts, notebooks
@@ -379,19 +641,22 @@ lucky.
              | Router: REST routes                                | /ws/arena/:id
              v                                                    v
  +---------- qm::app services -----------+          +--------- ArenaManager ---------+
- | risk, optimise, plan, options,        |          | sessions: MarketSimulator +   |
- | pairs, execution, workspace           |          | OrderBook + latency queue +    |
- +-----------+---------------------------+          | GLFT bot, ~10 Hz ticks,        |
-             | library calls                         | report and leaderboard        |
-             v                                       +--------------------------------+
+ | risk, regimes, optimise, plan,        |          | sessions: MarketSimulator +   |
+ | options, pairs, lab, execution,       |          | OrderBook + latency queue +    |
+ | ledger, performance, rebalance,       |          | GLFT bot, ~10 Hz ticks,        |
+ | workspace, backup                     |          | report, leaderboard, history,  |
+ +-----------+---------------------------+          | replay and take-over           |
+             | library calls                         +--------------------------------+
+             v
    qm::risk  qm::stats  qm::pricing  qm::vol  qm::statarb  qm::strategy  qm::sim  qm::lob
 ```
 
 * **Server.** One I/O thread owns every socket and runs an epoll loop, woken through an
   eventfd; other platforms fall back to poll and a pipe. The HTTP/1.1 parser is incremental and
   strict: conflicting `Content-Length` and `Transfer-Encoding` headers are a 400. It handles
-  chunked bodies, pipelining and keep-alive. Limits are 64 KiB of headers, 16 MiB of body, 256
-  connections and a 30 s idle timeout. Handlers run on a worker pool, so a slow request never
+  chunked bodies, pipelining and keep-alive. Limits are 64 KiB of headers, 256 connections and a
+  30 s idle timeout. The body limit is 16 MiB by default, and the Desk raises it to 48 MiB for
+  CSV imports and backup restores. Handlers run on a worker pool, so a slow request never
   blocks the event loop. On SIGINT or SIGTERM the server stops accepting, finishes in-flight
   requests and sends WebSocket close frames, within a 3-second grace period.
 * **WebSocket.** RFC 6455 with:
@@ -412,8 +677,9 @@ lucky.
   Static files are served with content-hash ETags; path traversal is rejected.
 * **Persistence.** Every write goes to a temporary file, which is fsynced, renamed over the
   target, and followed by an fsync of the directory. A crash therefore leaves either the old
-  file or the new one, never a torn file.
-* **Interface.** About 6,300 lines of plain ES modules and CSS: no framework, no build step,
+  file or the new one, never a torn file. One Desk at a time holds a workspace's advisory lock,
+  and a restore replaces the workspace only at startup, in resumable phases (§2.8).
+* **Interface.** About 8,700 lines of plain ES modules and CSS: no framework, no build step,
   no external requests. Charts are hand-drawn SVG, with tooltips, keyboard focus, data-table
   fallbacks, and light and dark themes. At build time, `cmake/embed_assets.cmake` turns
   `web/` into byte arrays linked into the executable.
@@ -1149,6 +1415,18 @@ g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac
     $y_t = \alpha + \beta_t x_t + s_t + e_t$, $\beta_t = \beta_{t-1} + u_t$,
     $s_t = \phi s_{t-1} + \eta_t$. Its likelihood uses an allocation-free three-state filter at
     about 52 million steps/s.
+* **Gaussian hidden Markov models** (§2.6).
+  * The model is $r_t \mid z_t = i \sim N(\mu_i, \sigma_i^2)$, where $z_t$ is a Markov chain
+    with transition matrix $A$.
+  * The scaled forward–backward recursions give the filtered probabilities
+    $P(z_t \mid r_{1:t})$, the smoothed probabilities $P(z_t \mid r_{1:T})$ and the exact
+    log-likelihood $\sum_t \log c_t$.
+  * Viterbi decoding works in log space.
+  * Baum–Welch EM runs from several starts, with a variance floor in the M-step.
+  * Each regime's expected spell is $1/(1 - a_{ii})$, and the long-run shares are the
+    stationary distribution of $A$.
+  * The next-day VaR is the quantile of the Gaussian mixture with weights
+    $\pi_{t+1} = \pi_{t \mid t} A$, found by Brent's method.
 
 ### 4.11 Statistical arbitrage and performance statistics
 
@@ -1172,6 +1450,26 @@ g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac
   $SR^* = \sqrt{V[\widehat{SR}]}\big((1-\gamma_E)\Phi^{-1}(1 - 1/N) + \gamma_E\Phi^{-1}(1 - 1/(Ne))\big)$,
   where γ_E is the Euler–Mascheroni constant. The module also gives the Minimum Track Record
   Length, and confidence intervals from the stationary bootstrap of Politis & Romano (1994).
+* **Probability of backtest overfitting** (§2.5). Combinatorially symmetric cross-validation
+  works on a T × N matrix of returns, cut into S equal blocks.
+  * For each of the $\binom{S}{S/2}$ in-sample halves J, the setting $n^*$ with the best
+    in-sample Sharpe ratio gets an out-of-sample relative rank
+    $\bar\omega = \text{rank}/(N+1)$, and its logit is $\lambda = \ln(\bar\omega/(1-\bar\omega))$.
+  * PBO is the share of splits with $\lambda \le 0$.
+  * Each split also gives the out-of-sample Sharpe ratio of $n^*$ against its in-sample one,
+    for the degradation regression and the probability of an out-of-sample loss.
+* **Trading rules.** Each rule maps closes up to day t to weights for day t + 1, with
+  exponentially weighted volatility scaling (half-life in days) where the paper uses it, and a
+  stated warm-up after which every setting in a grid starts on the same day.
+* **Money-weighted return.** It is the rate r that solves
+  $\sum_k CF_k (1+r)^{-(d_k - d_0)/365} = 0$ over the investor's dated flows, with the final
+  value as the last flow. The solver works in y, the log growth over the whole span, so that
+  each flow is discounted by $e^{-y s_k}$, with $s_k$ its fraction of the span. It scans
+  y ∈ [−20, 20] in steps of 0.05 and refines every sign change with Brent's method. With
+  several roots, which non-conventional flow patterns can have, it reports the one closest to a
+  zero return. Modified Dietz for a period is
+  $(V_1 - V_0 - F)/(V_0 + \sum_k w_k F_k)$, where $w_k$ is the fraction of the period
+  remaining after flow k.
 
 ### 4.12 Portfolio risk
 
@@ -1241,6 +1539,16 @@ build.
 | ERC / long-only min-variance | Weights | SciPy L-BFGS-B / SLSQP | 2e-6 / 2e-5 |
 | Kupiec / Christoffersen | LR statistics, p-values | Closed form, SciPy χ² | 1e-10 / 1e-8 |
 | Stat-arb strategies | Independent random walks | No edge | Pass |
+| Gaussian HMM | Forward–backward probabilities and likelihood; Viterbi path | Brute-force enumeration of every state path, 20 cases | 1e-10; identical path |
+| Gaussian HMM | Simulated two-state process, T = 5,000 | Ground truth | σ within 6%, a_ii within 0.02 |
+| Gaussian HMM, one state | Fit | Closed-form Gaussian MLE | 1e-12 relative |
+| CSCV (PBO) | Fast block-moment algorithm | Direct enumeration of every split | Same winners; logits 1e-12, Sharpe ratios 1e-9 |
+| CSCV (PBO) | 50 settings of pure noise, 20 samples | ½ by symmetry | Mean within 0.08 of ½ |
+| Trading rules | Signals and positions by hand; changing every price after day t leaves weights and returns up to t unchanged | Hand computation; causality | 1e-12 |
+| XIRR | Worked example of the spreadsheet XIRR function | 37.3362535% | 1e-8 |
+| Time-weighted return | Flows of varying size and timing under uniform price moves | Invariance | 1e-10 |
+| Tax lots | Realised plus unrealised gain, shares and cash under FIFO, LIFO, HIFO and average cost | Invariance | 1e-6 relative |
+| SHA-256 | FIPS 180-4 examples, including one million 'a' | Published digests | Exact |
 
 ---
 
@@ -1301,7 +1609,7 @@ Build options:
 | `./build/qm_live_pipeline 2000000` | Threaded feed → strategy → gateway latency | < 1 s |
 | `./build/bench_lob`, `./build/bench_pricing`, `./build/bench_risk` | §6 | ~2 s / ~5 s / ~10 s |
 | `./build/qmarket_desk --check` | §2.1: every Desk service over loopback HTTP | < 1 s |
-| `./build/qmarket_desk`, then the Pairs scanner and the Arena | §2.3 and §2.4 on the demo universe | interactive |
+| `./build/qmarket_desk`, then the Pairs scanner, the Arena, the Strategy lab, Market regimes and Performance (Load example ledger) | §2.3 to §2.7 on the demo universe | interactive |
 
 The first argument of `qm_market_making` and `qm_microstructure` is the session length in
 hours, and the second is the seed.
@@ -1310,8 +1618,8 @@ hours, and the second is the seed.
 
 ## 8. Testing and continuous integration
 
-* **Test suite.** The self-registering suite `qm_tests` has 237 test cases and about
-  1,179,000 checks, and runs in about 10 s in Release.
+* **Test suite.** The self-registering suite `qm_tests` has 314 test cases and about
+  1,207,000 checks, and runs in about 16 s in Release.
 * **Test types:**
   * unit tests;
   * randomized differential tests: the matching engine, bitset and hash map against
@@ -1324,9 +1632,17 @@ hours, and the second is the seed.
   * server tests over real loopback sockets: HTTP parsing edge cases and request smuggling
     shapes, WebSocket framing and close handshakes, the Host and Origin checks, limits and
     timeouts;
-  * Desk service tests: each endpoint's contract and validation, recovery of planted effects
-    (the cointegrated pair, the leverage-free volatility model), workspace persistence and
-    corrupt-file handling, and replayable Arena sessions.
+  * Desk service tests:
+    * each endpoint's contract and validation;
+    * recovery of planted effects: the cointegrated pair, the leverage-free volatility model,
+      the strategy with a real edge, the two-regime process;
+    * workspace persistence and handling of corrupt files;
+    * ledger replay and its refusals;
+    * Arena sessions replayed byte for byte, and take-overs that rejoin the original;
+  * backup tests:
+    * every corruption and unsafe entry refused;
+    * pax and macOS archives accepted;
+    * restores interrupted at each step and then resumed.
 * **CI.** `.github/workflows/ci.yml` builds and tests three configurations with `-Werror`:
   GCC Release, Clang Release, and GCC with AddressSanitizer + UndefinedBehaviorSanitizer. The
   non-sanitizer jobs also run each research application as a smoke test, and every job runs
@@ -1338,10 +1654,10 @@ hours, and the second is the seed.
 
 ```
 include/qm/
-  core/      types.hpp rng.hpp object_pool.hpp spsc_ring.hpp latency.hpp
+  core/      types.hpp rng.hpp object_pool.hpp spsc_ring.hpp latency.hpp sha256.hpp
   math/      special.hpp linalg.hpp optimize.hpp sobol.hpp
   stats/     descriptive.hpp regression.hpp unit_root.hpp mean_reversion.hpp garch.hpp
-             kalman.hpp performance.hpp
+             kalman.hpp performance.hpp hmm.hpp overfitting.hpp
   lob/       order_book.hpp hier_bitset.hpp flat_id_map.hpp snapshot.hpp
   sim/       hawkes.hpp market_simulator.hpp
   signals/   microprice.hpp order_flow.hpp realized.hpp alpha.hpp
@@ -1350,20 +1666,23 @@ include/qm/
   pricing/   black_scholes.hpp heston.hpp quadrature.hpp monte_carlo.hpp brownian_bridge.hpp
              american.hpp sabr.hpp rough_bergomi.hpp
   vol/       svi.hpp
-  statarb/   synthetic.hpp backtest.hpp strategies.hpp
+  statarb/   synthetic.hpp backtest.hpp strategies.hpp rules.hpp
   risk/      covariance.hpp portfolio.hpp var.hpp
   net/       json.hpp http.hpp http_parser.hpp http_server.hpp websocket.hpp sha1.hpp base64.hpp
              assets.hpp
   app/       api.hpp workspace.hpp csv_import.hpp demo_data.hpp analytics.hpp (risk, optimiser,
-             planner, pairs) options_service.hpp execution_service.hpp arena*.hpp, and shared
-             helpers: selection, estimation, sampling, portfolio_math, dates, service_util
+             planner, pairs, regimes, strategy lab) ledger.hpp backup.hpp options_service.hpp
+             execution_service.hpp arena*.hpp (engine, session, leaderboard, history), and
+             shared helpers: selection, estimation, sampling, portfolio_math, dates,
+             service_util
   test/      qm_test.hpp
 src/         implementations, compiled into the static library libqmarket
 tests/       test_*.cpp, one runner (qm_tests)
 apps/        qm_market_making qm_microstructure qm_pricing qm_statarb qm_risk qm_live_pipeline
              qmarket_desk
 bench/       bench_lob bench_pricing bench_risk
-web/         index.html, css/, js/ (app shell, API client, SVG charts) and js/views/ (one per page)
+web/         index.html, css/, js/ (app shell, API client, SVG charts, command palette) and
+             js/views/ (one per page)
 cmake/       embed_assets.cmake: compiles web/ into the qmarket_desk executable
 docs/        MICROSTRUCTURE.md PRICING.md STATARB_RISK.md DESK_PRD.md DESK_API.md images/
 ```
@@ -1413,6 +1732,17 @@ Further reading:
   its interval.
 * **Sharpe ratios.** Market-making Sharpe ratios are reported per session and not annualised, for
   the reasons in §3.1.
+* **Overfitting statistics.** The deflated Sharpe ratio treats the spread of Sharpe ratios
+  across settings as noise, so it over-deflates grids whose settings differ systematically,
+  for example by cost drag (§2.5). CSCV's halves partition one sample, so its degradation slope
+  has a built-in pull towards −1. Neither statistic accounts for rules tried outside the grid.
+* **Regimes.** Emissions are Gaussian within each state, and the transition matrix is constant,
+  so regime changes cannot depend on observed variables such as volatility or spreads. A
+  Student-t emission or a time-varying transition model would address each limit. The
+  persistence rule (a_ii ≥ ½) is a judgement, not a test.
+* **Ledger.** One currency and no corporate actions: splits and spin-offs must be entered as
+  trades. The long-term threshold is one year, and the Desk applies no wash-sale or other
+  jurisdiction-specific tax rule. It reports gains; it gives no tax advice.
 
 ---
 
@@ -1482,5 +1812,28 @@ Further reading:
 * Newey, W. K. & West, K. D. (1987). A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix. *Econometrica* 55(3).
 * Politis, D. N. & Romano, J. P. (1994). The stationary bootstrap. *JASA* 89(428).
 * Spinu, F. (2013). An algorithm for computing risk parity weights. SSRN 2297383.
+
+**Backtest overfitting, trading rules and regimes**
+* Bailey, D. H., Borwein, J., López de Prado, M. & Zhu, Q. J. (2017). The probability of backtest overfitting. *Journal of Computational Finance* 20(4).
+* Baum, L. E., Petrie, T., Soules, G. & Weiss, N. (1970). A maximization technique occurring in the statistical analysis of probabilistic functions of Markov chains. *Annals of Mathematical Statistics* 41(1).
+* Biernacki, C., Celeux, G. & Govaert, G. (2003). Choosing starting values for the EM algorithm for getting the highest likelihood in multivariate Gaussian mixture models. *Computational Statistics & Data Analysis* 41(3–4).
+* Brock, W., Lakonishok, J. & LeBaron, B. (1992). Simple technical trading rules and the stochastic properties of stock returns. *Journal of Finance* 47(5).
+* Hamilton, J. D. (1989). A new approach to the economic analysis of nonstationary time series and the business cycle. *Econometrica* 57(2).
+* Jegadeesh, N. & Titman, S. (1993). Returns to buying winners and selling losers: implications for stock market efficiency. *Journal of Finance* 48(1).
+* Lehmann, B. N. (1990). Fads, martingales, and market efficiency. *Quarterly Journal of Economics* 105(1).
+* Lo, A. W. & MacKinlay, A. C. (1990). When are contrarian profits due to stock market overreaction? *Review of Financial Studies* 3(2).
+* Moreira, A. & Muir, T. (2017). Volatility-managed portfolios. *Journal of Finance* 72(4).
+* Moskowitz, T. J., Ooi, Y. H. & Pedersen, L. H. (2012). Time series momentum. *Journal of Financial Economics* 104(2).
+* Rabiner, L. R. (1989). A tutorial on hidden Markov models and selected applications in speech recognition. *Proceedings of the IEEE* 77(2).
+* Schwarz, G. (1978). Estimating the dimension of a model. *Annals of Statistics* 6(2).
+* Viterbi, A. J. (1967). Error bounds for convolutional codes and an asymptotically optimum decoding algorithm. *IEEE Transactions on Information Theory* 13(2).
+
+**Performance measurement and data integrity**
+* Bacon, C. R. (2008). *Practical Portfolio Performance Measurement and Attribution*, 2nd ed. Wiley.
+* Brent, R. P. (1973). *Algorithms for Minimization without Derivatives*. Prentice-Hall.
+* CFA Institute (2019). *Global Investment Performance Standards (GIPS) for Firms*, 2020 edition.
+* Dietz, P. O. (1968). Components of a measurement model: rate of return, risk, and timing. *Journal of Finance* 23(2).
+* IEEE (2017). *IEEE Std 1003.1-2017 (POSIX)*, `pax` utility: the ustar and pax interchange formats.
+* NIST (2015). *FIPS PUB 180-4: Secure Hash Standard*.
 
 Full per-module reference lists are in the three documents under `docs/`.

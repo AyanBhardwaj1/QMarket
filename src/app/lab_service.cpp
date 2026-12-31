@@ -349,6 +349,33 @@ std::string pct(double x, int digits = 0) {
   std::snprintf(buf, sizeof buf, "%.*f%%", digits, 100.0 * x);
   return buf;
 }
+/// Spearman rank correlation, with tied values given their mean rank; NaN
+/// when either series is constant.
+double rank_correlation(const std::vector<double>& a, const std::vector<double>& b) {
+  const std::size_t n = a.size();
+  const auto ranks = [n](const std::vector<double>& v) {
+    std::vector<std::size_t> idx(n);
+    for (std::size_t i = 0; i < n; ++i) idx[i] = i;
+    std::stable_sort(idx.begin(), idx.end(), [&](std::size_t x, std::size_t y) { return v[x] < v[y]; });
+    std::vector<double> r(n);
+    for (std::size_t i = 0; i < n;) {
+      std::size_t j = i;
+      while (j + 1 < n && v[idx[j + 1]] == v[idx[i]]) ++j;
+      for (std::size_t k = i; k <= j; ++k) r[idx[k]] = 0.5 * static_cast<double>(i + j);
+      i = j + 1;
+    }
+    return r;
+  };
+  const std::vector<double> ra = ranks(a), rb = ranks(b);
+  const double m = 0.5 * static_cast<double>(n - 1);
+  double sab = 0.0, saa = 0.0, sbb = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    sab += (ra[i] - m) * (rb[i] - m);
+    saa += (ra[i] - m) * (ra[i] - m);
+    sbb += (rb[i] - m) * (rb[i] - m);
+  }
+  return saa > 0.0 && sbb > 0.0 ? sab / std::sqrt(saa * sbb) : std::nan("");
+}
 std::string lower_first(std::string s) {
   if (!s.empty() && s[0] >= 'A' && s[0] <= 'Z') s[0] = static_cast<char>(s[0] - 'A' + 'a');
   return s;
@@ -882,6 +909,29 @@ Json lab_run_report(const Json& req, const Workspace& ws) {
                     " configurations tried, the chance that its true Sharpe ratio is above zero is " + pct(dsr) +
                     " (the deflated Sharpe ratio); judged on its own it would be " +
                     pct(stats::probabilistic_sharpe(b.ret, 0.0)) + ".");
+  // The deflation reads every difference between configurations as luck. When
+  // the no-skill hurdle is above the best result, say so, and say when costs
+  // explain much of the spread, as they do for rules that trade daily.
+  if (N >= 2 && std::isfinite(sr_hurdle) && sr_hurdle > b.sharpe) {
+    std::string note = "The Sharpe ratios range from " + fmt("%.2f", runs[by_sharpe.front()].sharpe) + " to " +
+                       fmt("%.2f", b.sharpe) + ". With that much spread across " + std::to_string(N) +
+                       " configurations, the best would be expected to reach " + fmt("%.2f", sr_hurdle) +
+                       " by luck alone, so the deflated figure is low. The deflation treats every difference "
+                       "between configurations as luck: where they differ for a known reason it is too strict, "
+                       "and the overfitting probability is the better guide.";
+    if (cost_bps > 0.0) {
+      std::vector<double> sh(N), to(N);
+      for (std::size_t j = 0; j < N; ++j) {
+        sh[j] = runs[j].sharpe;
+        to[j] = runs[j].turnover;
+      }
+      const double rho = rank_correlation(sh, to);
+      if (std::isfinite(rho) && rho <= -0.5)
+        note += " Here much of the spread follows trading costs: the configurations that trade most have the "
+                "lowest Sharpe ratios (rank correlation " + fmt("%.2f", rho) + " between Sharpe ratio and turnover).";
+    }
+    notes.push_back(std::move(note));
+  }
   if (N == 1)
     notes.push_back("The configuration had a Sharpe ratio of " + fmt("%.2f", b.sharpe) +
                     "; the chance that its true Sharpe ratio is above zero is " + pct(dsr) +

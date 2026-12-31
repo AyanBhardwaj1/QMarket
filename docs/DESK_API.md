@@ -653,6 +653,10 @@ Response:
   Baum–Welch EM (scaled forward–backward, Rabiner 1989) from `n_starts` starting values:
   quantile-based ones and seeded random ones. Every start gets 30 EM iterations; the three best
   run on to convergence. Each state's variance is kept at or above 1% of the sample variance.
+* `bic_states` is the number of states with the lowest BIC among the persistent models (among
+  all of them when `persistent_only` is false). `selected_states` is the number fitted: the same,
+  unless the request's `states` fixes it. When the persistence rule changes the choice, a note
+  says which model BIC alone preferred and why it was set aside.
 * States are ordered by volatility, calmest first, and labelled `calm` / `turbulent` (two
   states), `calm` / `normal` / `turbulent` (three) or `single` (one).
 * `models[].n_params` is K² + 2K − 1 (initial distribution, transitions, means and variances);
@@ -776,7 +780,11 @@ Response:
 * **`deflation`**: the deflated Sharpe ratio of `best` (Bailey & López de Prado 2014) with
   `n_trials` = `n_configs` and the observed variance of their Sharpe ratios (`sharpe_variance`,
   annualised); `expected_max_sharpe` is the best Sharpe ratio expected from that many trials with no
-  skill. With one configuration it equals the probabilistic Sharpe ratio.
+  skill. With one configuration it equals the probabilistic Sharpe ratio. When
+  `expected_max_sharpe` exceeds the best Sharpe ratio, a note gives the range of Sharpe ratios and
+  says that the deflation reads every difference between configurations as luck. With costs above
+  zero and a Spearman correlation of −0.5 or less between Sharpe ratio and turnover, it adds that
+  trading costs explain much of the spread.
 * **`pbo`** (null with one configuration): combinatorially symmetric cross-validation (Bailey,
   Borwein, López de Prado & Zhu 2017). The daily returns of the configurations are cut into
   `blocks` blocks of `block_days` (the first `days_dropped` days are left out); for each of the
@@ -793,8 +801,9 @@ Response:
   of range, unknown parameters (`grid.<name>`), duplicates (`grid.fast[2]`), a grid in which no
   configuration can run, too short a history for the longest warm-up (`grid`) or for the blocks
   (`cscv_blocks`).
-* **Cost.** 200 configurations on the 12-asset demo dataset take 0.1 to 0.25 s with 16 blocks and about
-  0.5 s with 20 (184,756 splits).
+* **Cost.** 200 configurations on the 12-asset demo dataset take 0.05 to 0.08 s with 16 blocks and
+  about 0.5 s with 20 (184,756 splits), on four cores. The CSCV step alone, for 200 configurations
+  and 16 blocks, is about 40 ms on one core.
 
 ## Execution
 

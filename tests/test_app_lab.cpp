@@ -264,6 +264,24 @@ TEST_CASE("app/lab: realistic behaviour on the demo universe") {
   for (std::size_t k = 0; k < ma["configs"].size(); ++k)
     CHECK(ma5["configs"].at(k)["sharpe"].as_number() < ma["configs"].at(k)["sharpe"].as_number());
 
+  // When the no-skill hurdle of the deflated Sharpe ratio is above the best
+  // result, a note explains it, and for short-term reversal, whose daily
+  // settings lose to costs, it names turnover. Volatility targeting's settings
+  // are nearly identical, so its hurdle is low and there is no such note.
+  const auto note_with = [](const Json& r, const std::string& text) {
+    for (const Json& note : r["notes"].as_array())
+      if (note.as_string().find(text) != std::string::npos) return true;
+    return false;
+  };
+  const Json rv = f.ok(R"({"dataset":"demo","rule":"reversal","cost_bps":5})");
+  REQUIRE(rv["deflation"]["expected_max_sharpe"].as_number() > rv["best"]["stats"]["sharpe"].as_number());
+  CHECK(note_with(rv, "by luck alone"));
+  CHECK(note_with(rv, "follows trading costs"));
+  const Json rv0 = f.ok(R"({"dataset":"demo","rule":"reversal","cost_bps":0})");
+  CHECK(!note_with(rv0, "follows trading costs"));
+  CHECK(vt["deflation"]["expected_max_sharpe"].as_number() < vt["best"]["stats"]["sharpe"].as_number());
+  CHECK(!note_with(vt, "by luck alone"));
+
   // A vol-targeted demo portfolio, from the workspace.
   const Json list = Json::parse(f.send("GET", "/api/portfolios", "").body);
   REQUIRE(list["portfolios"].size() >= 1);
