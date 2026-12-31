@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "qm/math/linalg.hpp"
+#include "qm/stats/garch.hpp"
 
 namespace qm::risk {
 
@@ -33,6 +34,9 @@ RiskEstimate historical_var(const Vector& returns, double alpha = 0.99);
 RiskEstimate gaussian_var(const Vector& returns, double alpha = 0.99);
 RiskEstimate cornish_fisher_var(const Vector& returns, double alpha = 0.99);
 RiskEstimate filtered_historical_var(const Vector& returns, double alpha = 0.99, bool gjr = false);
+/// Filtered historical simulation from an existing GARCH or GJR fit: the next-day
+/// volatility forecast times the empirical quantile of the standardised residuals.
+RiskEstimate filtered_historical_var(const stats::GarchFit& fit, double alpha = 0.99);
 
 struct MonteCarloSpec {
   std::size_t n_sims = 100000;

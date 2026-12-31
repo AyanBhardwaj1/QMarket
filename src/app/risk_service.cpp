@@ -57,8 +57,30 @@ struct ModelResult {
   const char* label;
   risk::RiskEstimate est;
   std::optional<risk::RollingBacktest> bt;
+  std::optional<stats::GarchFit> fit;  // the two filtered-HS models only
   std::string error;
 };
+
+// Volatility half-life in days: shocks to the conditional variance decay
+// geometrically at the persistence rate alpha + gamma / 2 + beta.
+double vol_half_life(double persistence) {
+  return persistence > 0.0 && persistence < 1.0 ? std::log(0.5) / std::log(persistence) : std::nan("");
+}
+
+Json garch_json(const stats::GarchFit& f) {
+  Json j = Json::object();
+  j["omega"] = svc::num(f.params.omega);
+  j["alpha"] = svc::num(f.params.alpha);
+  j["beta"] = svc::num(f.params.beta);
+  j["gamma"] = f.gjr ? svc::num(f.params.gamma) : Json();
+  j["persistence"] = svc::num(f.params.persistence());
+  j["half_life_days"] = svc::num(vol_half_life(f.params.persistence()));
+  j["next_day_vol"] = svc::num(std::sqrt(f.next_sigma2 * kTradingDays));
+  j["long_run_vol"] = svc::num(std::sqrt(f.params.unconditional_variance() * kTradingDays));
+  j["loglik"] = svc::num(f.loglik);
+  j["converged"] = f.converged;
+  return j;
+}
 
 std::string pct_text(double x, int digits = 1) {
   char buf[32];
@@ -260,11 +282,11 @@ Json risk_report(const Json& req, const Workspace& ws) {
 
   // --- VaR / ES with backtests ---------------------------------------------
   std::vector<ModelResult> models = {
-      {"historical", "Historical simulation", {}, std::nullopt, {}},
-      {"gaussian", "Gaussian", {}, std::nullopt, {}},
-      {"cornish_fisher", "Cornish-Fisher", {}, std::nullopt, {}},
-      {"fhs_garch", "Filtered HS (GARCH)", {}, std::nullopt, {}},
-      {"fhs_gjr", "Filtered HS (GJR-GARCH)", {}, std::nullopt, {}},
+      {"historical", "Historical simulation", {}, std::nullopt, std::nullopt, {}},
+      {"gaussian", "Gaussian", {}, std::nullopt, std::nullopt, {}},
+      {"cornish_fisher", "Cornish-Fisher", {}, std::nullopt, std::nullopt, {}},
+      {"fhs_garch", "Filtered HS (GARCH)", {}, std::nullopt, std::nullopt, {}},
+      {"fhs_gjr", "Filtered HS (GJR-GARCH)", {}, std::nullopt, std::nullopt, {}},
   };
   const bool backtest = n >= kBacktestWindow + kMinBacktestDays;
   const std::size_t bt_days = backtest ? n - kBacktestWindow : 0;
@@ -290,8 +312,13 @@ Json risk_report(const Json& req, const Workspace& ws) {
           [&] { return risk::rolling_var_backtest(r, kBacktestWindow, conf, risk::cornish_fisher_var); });
     } else {
       const bool gjr = task == 2;
+      ModelResult& m = models[task + 2];
       run(
-          models[task + 2], [&] { return risk::filtered_historical_var(r, conf, gjr); },
+          m,
+          [&] {
+            m.fit = stats::fit_garch(r, gjr);
+            return risk::filtered_historical_var(*m.fit, conf);
+          },
           [&] { return risk::rolling_fhs_backtest(r, kBacktestWindow, conf, refit, gjr); });
     }
   });
@@ -312,6 +339,7 @@ Json risk_report(const Json& req, const Workspace& ws) {
     mj["var_value"] = ok ? money(v) : Json();
     mj["es_value"] = ok ? money(es) : Json();
     mj["backtest"] = m.bt ? backtest_json(*m.bt) : Json();
+    if (m.fit) mj["fit"] = garch_json(*m.fit);
     if (!m.error.empty()) mj["error"] = m.error;
     var_list.push_back(std::move(mj));
     if (!m.bt || !ok) continue;
@@ -319,7 +347,13 @@ Json risk_report(const Json& req, const Workspace& ws) {
     auto better = [&](const ModelResult& a, const ModelResult& b) {
       const bool pa = a.bt->test.p_cc > 0.05, pb = b.bt->test.p_cc > 0.05;
       if (pa != pb) return pa;
-      if (pa) return stats::mean(a.bt->var) < stats::mean(b.bt->var);
+      // Differences under 0.01% of VaR are optimiser tolerance, and a tie
+      // keeps the earlier, simpler model: GJR with a zero asymmetry term is
+      // GARCH, and should not win on the fifth significant digit.
+      if (pa) {
+        const double ma = stats::mean(a.bt->var), mb = stats::mean(b.bt->var);
+        return ma < mb * (1.0 - 1e-4);
+      }
       return a.bt->test.p_cc > b.bt->test.p_cc;
     };
     if (!recommended || better(m, *recommended)) recommended = &m;
@@ -459,6 +493,36 @@ Json risk_report(const Json& req, const Workspace& ws) {
   } else {
     notes.push_back("The VaR backtests need at least " + std::to_string(kBacktestWindow + kMinBacktestDays) +
                     " daily returns; choose a longer history to run them.");
+  }
+  if (const ModelResult &g = models[3], &j = models[4]; g.fit && j.fit) {
+    // A likelihood-ratio statistic for gamma = 0 has a boundary null: half
+    // chi-square(0), half chi-square(1), so the 5% critical value is 2.71.
+    const double lr = 2.0 * (j.fit->loglik - g.fit->loglik);
+    const double gamma = j.fit->params.gamma;
+    const double alpha = j.fit->params.alpha;
+    if (gamma < 1e-4)
+      notes.push_back("GJR-GARCH found no sign that falls raise volatility more than rises (its asymmetry term is "
+                      "zero), so it reduces to GARCH and the two give the same estimate.");
+    else
+      notes.push_back(std::string("GJR-GARCH: ") +
+                      (alpha < 1e-3 ? "only falls raise next-day variance; rises of the same size barely move it"
+                                    : "a fall raises next-day variance " + svc::grouped(1.0 + gamma / alpha, 1) +
+                                          " times as much as a rise of the same size") +
+                      (lr > 2.71 ? " (significant at 5%, likelihood ratio " + svc::grouped(lr, 1) + ")."
+                                 : ", but the improvement in fit is not significant at 5%."));
+    // With a tiny reaction term beta is barely identified, and with a short
+    // half-life the forecast is the long-run level within days; either way the
+    // useful statement is that clustering is weak, not a half-life.
+    const stats::GarchParams& gp = g.fit->params;
+    const double hl = vol_half_life(gp.persistence());
+    if (gp.alpha < 0.02 || !(hl >= 5.0))
+      notes.push_back("Volatility clustering is weak over this window (GARCH persistence " +
+                      svc::grouped(gp.persistence(), 3) +
+                      "): shocks to volatility fade within days, so the forecast stays near the long-run level of " +
+                      pct_text(std::sqrt(gp.unconditional_variance() * kTradingDays)) + " a year.");
+    else
+      notes.push_back("Volatility shocks fade with a half-life of about " + svc::grouped(hl, 0) +
+                      " trading days (GARCH persistence " + svc::grouped(gp.persistence(), 3) + ").");
   }
   if (const double dd = ps.max_drawdown; dd > 0.0)
     notes.push_back("The worst peak-to-trough fall over the window was " + pct_text(dd) + ".");

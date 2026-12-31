@@ -153,7 +153,9 @@ TEST_CASE("app/risk: demo portfolio report") {
       CHECK(bt[p].as_number() >= 0.0 && bt[p].as_number() <= 1.0);
     CHECK(bt["pass"].as_bool() == (bt["cc_p"].as_number() > 0.05));
   }
-  // The recommendation follows the documented rule.
+  // The recommendation follows the documented rule: among the models that
+  // pass, the lowest average VaR, where a model must beat the earlier one by
+  // more than 0.01% to displace it.
   const std::string rec = out["recommended_model"].as_string();
   std::string expect;
   double best = 0.0;
@@ -161,11 +163,41 @@ TEST_CASE("app/risk: demo portfolio report") {
   for (const Json& m : out["var"].as_array()) any_pass = any_pass || m["backtest"]["pass"].as_bool();
   for (const Json& m : out["var"].as_array()) {
     const Json& bt = m["backtest"];
-    const double score = any_pass ? -bt["avg_var"].as_number() : bt["cc_p"].as_number();
     if (any_pass && !bt["pass"].as_bool()) continue;
-    if (expect.empty() || score > best) expect = m["model"].as_string(), best = score;
+    const double score = any_pass ? bt["avg_var"].as_number() : bt["cc_p"].as_number();
+    const bool better = any_pass ? score < best * (1.0 - 1e-4) : score > best;
+    if (expect.empty() || better) expect = m["model"].as_string(), best = score;
   }
   CHECK(rec == expect);
+
+  // Fitted volatility models: GARCH has no asymmetry term, GJR has one, and
+  // both are covariance stationary with a sensible next-day forecast.
+  for (const char* key : {"fhs_garch", "fhs_gjr"}) {
+    const Json& f = (*model(out, key))["fit"];
+    REQUIRE(f.is_object());
+    CHECK(f["converged"].as_bool());
+    CHECK(f["alpha"].as_number() >= 0.0 && f["beta"].as_number() >= 0.0);
+    CHECK(f["persistence"].as_number() > 0.0 && f["persistence"].as_number() < 1.0);
+    CHECK_NEAR(f["half_life_days"].as_number(), std::log(0.5) / std::log(f["persistence"].as_number()), 1e-9);
+    CHECK(f["next_day_vol"].as_number() > 0.01 && f["next_day_vol"].as_number() < 1.0);
+    CHECK(f["long_run_vol"].as_number() > 0.01 && f["long_run_vol"].as_number() < 1.0);
+  }
+  CHECK((*model(out, "fhs_garch"))["fit"]["gamma"].is_null());
+  CHECK((*model(out, "fhs_gjr"))["fit"]["gamma"].as_number() >= 0.0);
+  // GJR nests GARCH, so its likelihood is never meaningfully lower.
+  CHECK((*model(out, "fhs_gjr"))["fit"]["loglik"].as_number() >=
+        (*model(out, "fhs_garch"))["fit"]["loglik"].as_number() - 1e-3);
+  // The demo has no leverage effect: GJR collapses to GARCH, the note says
+  // so, and the tie goes to the simpler model.
+  CHECK((*model(out, "fhs_gjr"))["fit"]["gamma"].as_number() < 1e-4);
+  CHECK(rec != "fhs_gjr");
+  bool gjr_note = false, vol_note = false;
+  for (const Json& n : out["notes"].as_array()) {
+    gjr_note = gjr_note || n.as_string().find("reduces to GARCH") != std::string::npos;
+    vol_note = vol_note || n.as_string().find("half-life of about") != std::string::npos;
+  }
+  CHECK(gjr_note);
+  CHECK(vol_note);
 
   // Risk contributions add up to the ex-ante volatility; shares add up to one.
   double csum = 0.0, psum = 0.0, rw = 0.0;

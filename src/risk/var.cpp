@@ -70,7 +70,10 @@ RiskEstimate cornish_fisher_var(const Vector& r, double alpha) {
 }
 
 RiskEstimate filtered_historical_var(const Vector& r, double alpha, bool gjr) {
-  const stats::GarchFit fit = stats::fit_garch(r, gjr);
+  return filtered_historical_var(stats::fit_garch(r, gjr), alpha);
+}
+
+RiskEstimate filtered_historical_var(const stats::GarchFit& fit, double alpha) {
   const double sig = std::sqrt(fit.next_sigma2);
   const double q = stats::quantile(fit.std_resid, 1.0 - alpha);
   return {-(fit.params.mu + sig * q), -(fit.params.mu + sig * tail_mean(fit.std_resid, q))};

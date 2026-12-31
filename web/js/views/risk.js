@@ -78,10 +78,24 @@ export async function mount(page, ctx) {
     const money = (v) => F.money(v, md);
     const smoney = (v) => F.signedMoney(v, md);
 
+    // The volatility model behind the filtered-HS estimates: GJR when it is the
+    // recommended model, otherwise plain GARCH.
+    const fitOf = (key) => { const m = (r.var || []).find((v) => v.model === key); return m && m.fit ? m.fit : null; };
+    const gf = (r.recommended_model === 'fhs_gjr' && fitOf('fhs_gjr')) || fitOf('fhs_garch');
+    const volTile = gf && typeof gf.next_day_vol === 'number' && typeof gf.long_run_vol === 'number' ? (() => {
+      const ratio = gf.next_day_vol / gf.long_run_vol;
+      const word = ratio > 1.15 ? 'above' : ratio < 0.87 ? 'below' : 'close to';
+      const hl = typeof gf.half_life_days === 'number' && gf.half_life_days >= 5 ? ` · half-life ${F.int(gf.half_life_days)} days` : '';
+      return stat({ label: 'Volatility forecast', value: F.pct(gf.next_day_vol), tone: ratio > 1.15 ? 'bad' : null,
+        sub: `Long-run ${F.pct(gf.long_run_vol)}${hl}`,
+        means: `Tomorrow's GARCH forecast, annualised: ${word} the long-run level.` });
+    })() : null;
+
     el.appendChild(h('div', { class: 'stats' },
       stat({ label: 'Value', value: hasValue ? F.money(r.value) : F.NA, sub: typeof r.cash_weight === 'number' ? `${F.pct(r.cash_weight)} in cash` : null }),
       stat({ label: 'Annual return', value: F.signedPct(s.ann_return), sub: typeof s.cagr === 'number' ? `Compound ${F.pct(s.cagr)} a year` : null, means: 'Average yearly gain over the history used.' }),
       stat({ label: 'Annual volatility', value: F.pct(s.ann_vol), means: `A typical year lands within about ±${F.pct(s.ann_vol, 0)} of the average.` }),
+      volTile,
       stat({ label: 'Sharpe ratio', value: F.num(s.sharpe), sub: `Sortino ${F.num(s.sortino)}`, means: 'Return per unit of volatility. Sortino counts only downside swings.' }),
       stat({ label: 'Max drawdown', value: F.pct(s.max_drawdown), tone: 'bad', sub: `Calmar ${F.num(s.calmar)}`, means: 'Worst fall from a peak. Calmar is yearly return divided by it.' }),
       stat({ label: 'Probabilistic Sharpe', value: F.pct(s.psr, 0), means: 'Chance that the true Sharpe ratio is above zero, given the sample length, skew and fat tails.' }),

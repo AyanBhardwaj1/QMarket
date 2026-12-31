@@ -114,8 +114,11 @@ Response:
            "psr", "skew", "excess_kurtosis", "n_days", "best_day", "worst_day"},
  "var": [{"model": "historical|gaussian|cornish_fisher|fhs_garch|fhs_gjr", "label": "Filtered HS (GARCH)",
           "var": 0.021, "es": 0.029, "var_value": 2625.0, "es_value": 3625.0,
-          "backtest": {"days", "exceptions", "expected", "rate", "kupiec_p", "christoffersen_p", "cc_p", "pass": true}}],
- "recommended_model": "fhs_gjr",
+          "backtest": {"days", "exceptions", "expected", "rate", "kupiec_p", "christoffersen_p", "cc_p", "pass": true,
+                       "avg_var"},
+          "fit": {"omega", "alpha", "beta", "gamma": null, "persistence": 0.974, "half_life_days": 26.7,
+                  "next_day_vol": 0.112, "long_run_vol": 0.107, "loglik", "converged": true}}],
+ "recommended_model": "fhs_garch",
  "risk_contributions": [{"symbol", "weight", "vol", "contribution", "pct"}],
  "correlation": {"symbols": [], "matrix": [[]], "method": "ledoit_wolf", "shrinkage": 0.21},
  "equity": {"dates": [], "values": []},
@@ -132,7 +135,17 @@ Response:
 * The backtest is a rolling 500-day window over the lookback, skipped (null) when the data is
   too short.
 * The recommended model is the passing model (`cc_p` > 0.05) with the smallest average VaR;
-  if none passes, the one with the highest `cc_p`.
+  if none passes, the one with the highest `cc_p`. A later model must beat an earlier one by
+  more than 0.01% of VaR to displace it, so GJR-GARCH with a zero asymmetry term (which is
+  GARCH) never wins on optimiser rounding.
+* `fit` is present on the two filtered-HS models: the GARCH(1,1) or GJR-GARCH(1,1) maximum-
+  likelihood fit on the whole lookback. `gamma` is the GJR asymmetry term (null for GARCH);
+  `persistence` is α + γ/2 + β; `half_life_days` is ln ½ / ln(persistence); `next_day_vol` and
+  `long_run_vol` are annualised (×√252).
+* The notes compare the two fits. They say when GJR collapses to GARCH (γ < 10⁻⁴); otherwise
+  they give the asymmetry as the ratio (α + γ)/α and test γ = 0 by likelihood ratio, using the
+  boundary null ½χ²₀ + ½χ²₁ with a 5% critical value of 2.71. They report the GARCH volatility
+  half-life, or say that clustering is weak when α < 0.02 or the half-life is under five days.
 
 ## Optimiser
 
