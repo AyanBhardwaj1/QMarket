@@ -80,14 +80,14 @@ const GROUPS = [
         refs: ['Bailey, D., Borwein, J., López de Prado, M. and Zhu, Q. (2014). Pseudo-mathematics and financial charlatanism. Notices of the AMS 61(5).'],
       },
       {
-        id: 'psr', name: 'Probabilistic and deflated Sharpe ratios', used: [['Optimiser', '#/optimize'], ['Pairs scanner', '#/pairs']],
+        id: 'psr', name: 'Probabilistic and deflated Sharpe ratios', used: [['Optimiser', '#/optimize'], ['Pairs scanner', '#/pairs'], ['Strategy lab', '#/lab']],
         what: 'The probabilistic Sharpe ratio is the chance that the true Sharpe ratio is above a benchmark, given the sample length, skew and fat tails. The deflated Sharpe ratio raises the benchmark to the best Sharpe ratio expected by luck from the number of strategies tried, so a winner picked from many backtests is judged fairly.',
         formula: 'PSR = Φ( (SR − SR*)·√(T − 1) / √(1 − γ₃·SR + (γ₄ − 1)/4·SR²) )',
         refs: ['Bailey, D. and López de Prado, M. (2012). The Sharpe ratio efficient frontier. Journal of Risk 15(2).', 'Bailey, D. and López de Prado, M. (2014). The deflated Sharpe ratio. Journal of Portfolio Management 40(5).'],
       },
       {
-        id: 'bootstrap', name: 'Stationary bootstrap', used: [['Goal planner', '#/plan'], ['Pairs scanner', '#/pairs']],
-        what: 'To simulate futures from history without assuming a distribution, returns are resampled in blocks of random length, so runs of good and bad months stay together. The goal planner uses it for thousands of paths; the pairs backtest uses it for the Sharpe ratio interval.',
+        id: 'bootstrap', name: 'Stationary bootstrap', used: [['Goal planner', '#/plan'], ['Pairs scanner', '#/pairs'], ['Strategy lab', '#/lab']],
+        what: 'To simulate futures from history without assuming a distribution, returns are resampled in blocks of random length, so runs of good and bad months stay together. The goal planner uses it for thousands of paths; the pairs backtest and the strategy lab use it for Sharpe ratio intervals.',
         refs: ['Politis, D. and Romano, J. (1994). The stationary bootstrap. Journal of the American Statistical Association 89(428).'],
       },
     ],
@@ -144,6 +144,29 @@ const GROUPS = [
         what: 'The half-life is how long a gap takes to close halfway under an AR(1) fit: ln 2 / −ln φ. The Hurst exponent measures how the range of the spread grows with time; below 0.5 suggests mean reversion and 0.5 a random walk.',
         formula: 'half-life = −ln 2 / ln φ',
         refs: ['Hurst, H. (1951). Long-term storage capacity of reservoirs. Transactions of the American Society of Civil Engineers 116.'],
+      },
+    ],
+  },
+  {
+    id: 'systematic', title: 'Systematic strategies and overfitting', methods: [
+      {
+        id: 'trading-rules', name: 'Trend, momentum, reversal and volatility-targeting rules', used: [['Strategy lab', '#/lab']],
+        what: 'Five classic rules, each turned into daily target weights decided at the close from past prices only and earned the next day, with costs on every change of weight. Time-series momentum holds each asset long after a rise over the lookback and short after a fall, sized so each would swing by the volatility target. The moving-average crossover holds an asset while its fast average is above its slow one. Cross-sectional momentum buys the assets that rose most over the formation period, leaving out the last few days, and long-short also sells the weakest. Short-term reversal buys the recent losers and sells the recent winners. Volatility targeting scales a base portfolio up when its recent volatility is low and down when it is high.',
+        formula: 'TS momentum: wᵢ = sign(rᵢ,ₜ₋ₗ→ₜ)·min(cap, σ*/σ̂ᵢ)/n      Vol target: wₜ = min(cap, σ*/σ̂ₜ)·w₀',
+        refs: [
+          'Moskowitz, T., Ooi, Y. H. and Pedersen, L. H. (2012). Time series momentum. Journal of Financial Economics 104(2).',
+          'Brock, W., Lakonishok, J. and LeBaron, B. (1992). Simple technical trading rules and the stochastic properties of stock returns. Journal of Finance 47(5).',
+          'Jegadeesh, N. and Titman, S. (1993). Returns to buying winners and selling losers: implications for stock market efficiency. Journal of Finance 48(1).',
+          'Lehmann, B. (1990). Fads, martingales, and market efficiency. Quarterly Journal of Economics 105(1).',
+          'Lo, A. and MacKinlay, A. C. (1990). When are contrarian profits due to stock market overreaction? Review of Financial Studies 3(2).',
+          'Moreira, A. and Muir, T. (2017). Volatility-managed portfolios. Journal of Finance 72(4).',
+        ],
+      },
+      {
+        id: 'cscv', name: 'Probability of backtest overfitting (CSCV)', used: [['Strategy lab', '#/lab']],
+        what: 'Try enough settings and one will look good by chance. Combinatorially symmetric cross-validation measures how often that happens. The test period is cut into S blocks; for every way of choosing half of them as the in-sample period, the setting with the best in-sample Sharpe ratio is ranked among all settings on the other half. The probability of backtest overfitting is the share of splits in which that winner came in at or below the median. With no real edge it is about one half; a value near zero means picking by backtest found settings that kept working. The lab also fits out-of-sample against in-sample Sharpe ratio of the winners (the degradation line) and counts how often the winner lost money out of sample.',
+        formula: 'λ = ln(ω / (1 − ω)),  ω = rank_OOS(n*) / (N + 1),   PBO = Pr[λ ≤ 0] over the C(S, S/2) splits',
+        refs: ['Bailey, D., Borwein, J., López de Prado, M. and Zhu, Q. (2017). The probability of backtest overfitting. Journal of Computational Finance 20(4).', 'Bailey, D., Borwein, J., López de Prado, M. and Zhu, Q. (2014). Pseudo-mathematics and financial charlatanism. Notices of the AMS 61(5).'],
       },
     ],
   },

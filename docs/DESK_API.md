@@ -406,6 +406,115 @@ Response:
   any model whose EM run stopped at its iteration limit.
 * On the demo data the full history takes about 0.1 s and a three-year window about 0.04 s.
 
+## Strategy lab
+
+Backtests one systematic rule over a grid of parameter configurations on a dataset's daily closes,
+then asks how much of the best result is luck.
+
+### `GET /api/lab/rules`
+The rules, each parameter's bounds, default and preset grid, and the limits:
+```json
+{"rules": [{"rule": "ma_crossover", "label": "Moving-average crossover", "source": "Brock, Lakonishok & LeBaron (1992)",
+            "summary", "min_symbols": 1, "uses_base": false, "heatmap": {"x": "fast", "y": "slow"},
+            "params": [{"key": "fast", "label": "Fast window", "unit": "days", "type": "integer", "min": 1, "max": 500,
+                        "default": 50, "preset": [1, 5, 10, 20, 40], "help"}, ...]}, ...],
+ "limits": {"max_configs": 200, "min_blocks": 2, "max_blocks": 20, "default_blocks": 16, "min_block_days": 20,
+            "min_test_days": 60, "max_symbols": 100}}
+```
+
+| `rule` | Rule | Parameters (preset grid) |
+|---|---|---|
+| `ts_momentum` | Time-series momentum (Moskowitz, Ooi & Pedersen 2012): long after a rise over `lookback` days, short after a fall, each asset scaled to `vol_target` by its EWMA volatility (centre of mass 60 days), capped at `leverage_cap` times its 1/n share | `lookback` days (21–504), `vol_target` (0.05–0.40), `leverage_cap` (2) |
+| `ma_crossover` | Moving-average crossover (Brock, Lakonishok & LeBaron 1992): 1/n of capital in each asset while its `fast`-day average is above its `slow`-day one, cash otherwise | `fast` days (1–40), `slow` days (50–250); combinations with `fast` ≥ `slow` are skipped |
+| `xs_momentum` | Cross-sectional momentum (Jegadeesh & Titman 1993): every `rebalance` days, the top `top_fraction` of assets by return over `formation` days ending `skip` days ago, held equally; `long_short` also sells the bottom fraction, half of capital per leg | `formation` (63–252), `skip` (0, 21), `top_fraction` (0.25, 0.5), `long_short` (false, true), `rebalance` (21) |
+| `reversal` | Short-term reversal (Lehmann 1990; Lo & MacKinlay 1990): every `rebalance` days, the `top_fraction` of assets that fell most over `formation` days bought and those that rose most sold short, half of capital per leg | `formation` (1–21), `top_fraction` (0.1–0.5), `rebalance` (1, 5, 21) |
+| `vol_target` | Volatility targeting (Moreira & Muir 2017): a base portfolio scaled by `min(leverage_cap, vol_target / σ)`, σ the EWMA volatility (half-life `halflife` days) of its daily returns | `halflife` (5–126), `vol_target` (0.06–0.15), `leverage_cap` (2) |
+
+### `POST /api/lab/run`
+Request:
+```json
+{"dataset": "demo", "rule": "ma_crossover", "symbols": [], "grid": {"fast": [5, 10, 20], "slow": [100, 200]},
+ "cost_bps": 5, "lookback_days": 0, "cscv_blocks": 16, "heatmap": {"x": "fast", "y": "slow"},
+ "base": {"portfolio": "<id>"}}
+```
+* `symbols`: empty or absent means every asset of the dataset (at most 100). `xs_momentum` and
+  `reversal` need at least two.
+* `grid`: `{parameter: [values]}` (a single value may be given without the array). Parameters left out
+  take their default; with no `grid` at all every parameter takes its preset grid. Configurations are
+  the product of the lists, the first parameter varying slowest; ids are their positions in that
+  order. At most 200 configurations; a larger grid is a 400 error.
+* `cost_bps`: charged on every change of weight, on the traded notional (default 5).
+* `lookback_days`: 0 tests over all the history the rules allow; otherwise at least 60, the test then
+  covering the last `lookback_days` days.
+* `cscv_blocks`: even, 2 to 20 (default 16). Each block needs at least 20 test days (422 otherwise).
+* `heatmap`: which parameters the heat map shows (`y` optional). By default the two with the most
+  values.
+* `base` (`vol_target` only): the portfolio to scale, `{"portfolio": "<id>"}` or
+  `{"weights": {...}}` / `{"holdings": [...], "cash": 0}` on the request's dataset; its symbols are then
+  the universe and `symbols` must be left out. A portfolio's cash stays cash. Without `base` the base
+  is equal weights over `symbols`.
+
+Response:
+```json
+{"dataset", "rule", "label", "source", "symbols": [...], "start": "2016-12-16", "end": "2025-08-29",
+ "days": 2270, "warmup_days": 249, "cost_bps": 5, "grid": {"fast": [1, 5, 10, 20, 40], "slow": [...]},
+ "n_configs": 25, "skipped": 0,
+ "configs": [{"id": 0, "params": {"fast": 1, "slow": 50}, "sharpe", "ann_return", "ann_vol", "max_drawdown", "turnover"}],
+ "best": {"id": 15, "params": {...},
+          "stats": {"sharpe": 0.51, "sharpe_ci": [-0.19, 1.11], "psr": 0.94, "dsr": 0.84, "ann_return", "ann_vol",
+                    "cagr", "max_drawdown", "turnover", "total_cost"},
+          "equity": {"dates", "values"}},
+ "median": {"id", "params", "stats": {..., "dsr": null}, "equity"},
+ "benchmark": {"stats", "equity"},
+ "base": {"stats", "equity", "weights": {...}},
+ "deflation": {"n_trials": 25, "sharpe_variance": 0.0084, "expected_max_sharpe": 0.18, "dsr": 0.84},
+ "heatmap": {"x": "fast", "y": "slow", "x_values": [...], "y_values": [...], "sharpe": [[...]], "counts": [[...]],
+             "aggregate": "single|mean"},
+ "pbo": {"value": 0.29, "n_splits": 12870, "blocks": 16, "block_days": 141, "days_dropped": 14,
+         "lambda_histogram": {"edges": [...], "counts": [...]},
+         "degradation": {"slope": -0.98, "intercept": 0.88, "r2": 0.68},
+         "points": {"is": [...], "oos": [...]}, "prob_oos_loss": 0.15,
+         "top_winners": [{"id": 15, "share": 0.62}],
+         "verdict": {"level": "good|warn|bad", "title", "text"}},
+ "notes": []}
+```
+* **Timing.** Weights are decided at the close of day t from prices up to t and earn day t + 1.
+  Every configuration is scored over the same days: from the first day on which the configuration
+  with the longest warm-up (`warmup_days`) can trade, or the last `lookback_days`. Each starts from
+  cash on that day and pays for its first purchase. Cash earns nothing; borrowing and shorting cost
+  nothing.
+* **Statistics.** Annualised with 252 days. `sharpe` is the mean over the standard deviation of daily
+  returns times √252; `turnover` is one-way traded notional per year, excluding the first purchase;
+  `total_cost` is the sum of costs as a fraction of capital. `sharpe_ci` is a 95% stationary-bootstrap
+  interval (1,000 resamples, mean block 20 days, fixed seed); the best configuration's interval
+  ignores that it was selected.
+* **`best`** has the highest Sharpe ratio (lowest id on ties); **`median`** is the configuration at the
+  median Sharpe ratio. **`benchmark`** buys the symbols in equal amounts on the first test day and
+  holds them (weights drift), paying `cost_bps` once. **`base`** (`vol_target` only) holds the base
+  portfolio at constant weights, unscaled.
+* **`deflation`**: the deflated Sharpe ratio of `best` (Bailey & López de Prado 2014) with
+  `n_trials` = `n_configs` and the observed variance of their Sharpe ratios (`sharpe_variance`,
+  annualised); `expected_max_sharpe` is the best Sharpe ratio expected from that many trials with no
+  skill. With one configuration it equals the probabilistic Sharpe ratio.
+* **`pbo`** (null with one configuration): combinatorially symmetric cross-validation (Bailey,
+  Borwein, López de Prado & Zhu 2017). The daily returns of the configurations are cut into
+  `blocks` blocks of `block_days` (the first `days_dropped` days are left out); for each of the
+  C(S, S/2) choices of half of the blocks as in-sample, the configuration with the best in-sample
+  Sharpe ratio is ranked out of sample, `λ = ln(ω / (1 − ω))` with ω = rank / (N + 1) (ties share
+  their average rank). `value` is the share of splits with λ ≤ 0; `prob_oos_loss` the share in which
+  the in-sample winner had a negative out-of-sample Sharpe ratio; `degradation` the least-squares
+  line of out-of-sample on in-sample Sharpe ratio of the winners (`slope` and `r2` null when the
+  in-sample values do not vary). `lambda_histogram` covers [−ln N, ln N] with 0 as an edge, λ = 0
+  counted to its left. `points` holds at most 500 of the splits, evenly sampled; `top_winners` the
+  configurations most often best in-sample. `verdict.level` is `bad` for PBO ≥ 0.5, `warn` for
+  PBO ≥ 0.2 and `good` below.
+* **Errors.** 400 for a malformed field or a grid of more than 200 configurations; 422 for values out
+  of range, unknown parameters (`grid.<name>`), duplicates (`grid.fast[2]`), a grid in which no
+  configuration can run, too short a history for the longest warm-up (`grid`) or for the blocks
+  (`cscv_blocks`).
+* **Cost.** 200 configurations on the 12-asset demo dataset take 0.1 to 0.25 s with 16 blocks and about
+  0.5 s with 20 (184,756 splits).
+
 ## Execution
 
 ### `POST /api/execution/plan`

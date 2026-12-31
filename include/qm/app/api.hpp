@@ -18,6 +18,9 @@ void register_workspace_routes(net::Router& router, Workspace& ws);
 void register_analytics_routes(net::Router& router, Workspace& ws);
 /// /api/regimes
 void register_regime_routes(net::Router& router, Workspace& ws);
+
+/// /api/lab/rules, /api/lab/run
+void register_lab_routes(net::Router& router, Workspace& ws);
 /// /api/options/price, /api/options/implied_vol, /api/options/strategy, /api/options/smile
 void register_options_routes(net::Router& router);
 /// /api/execution/plan

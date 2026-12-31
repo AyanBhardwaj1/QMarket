@@ -16,6 +16,7 @@ const ROUTES = {
   plan: { title: 'Goal planner', load: () => import('./views/plan.js') },
   options: { title: 'Options lab', load: () => import('./views/options.js') },
   pairs: { title: 'Pairs scanner', load: () => import('./views/pairs.js') },
+  lab: { title: 'Strategy lab', load: () => import('./views/lab.js') },
   execution: { title: 'Execution planner', load: () => import('./views/execution.js') },
   arena: { title: 'Arena', load: () => import('./views/arena.js') },
   methods: { title: 'Methods', load: () => import('./views/methods.js') },

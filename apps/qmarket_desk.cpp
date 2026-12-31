@@ -268,6 +268,7 @@ int run_check(std::uint16_t port, bool have_ui) {
       {"pairs scan", "POST", "/api/pairs/scan", R"({"dataset":"demo","max_results":5})"},
       {"regimes", "POST", "/api/regimes",
        R"({"dataset":"demo","weights":{"TECH-1":0.3,"BOND-AGG":0.4,"GOLD-SPOT":0.3},"lookback_days":756})"},
+      {"strategy lab", "POST", "/api/lab/run", R"({"dataset":"demo","rule":"ma_crossover","cost_bps":5})"},
       {"execution", "POST", "/api/execution/plan",
        R"({"side":"sell","shares":200000,"price":50,"adv":2000000,"daily_vol":0.02,"spread_bps":5,"days":2,"periods":20,"risk_aversion":1e-6})"},
       {"arena", "POST", "/api/arena/sessions", R"({"scenario":"normal","duration_s":60,"seed":7})"},
@@ -368,6 +369,7 @@ int main(int argc, char** argv) {
     qm::app::register_workspace_routes(router, workspace);
     qm::app::register_analytics_routes(router, workspace);
     qm::app::register_regime_routes(router, workspace);
+    qm::app::register_lab_routes(router, workspace);
     qm::app::register_options_routes(router);
     qm::app::register_execution_routes(router);
     arena.register_routes(router);

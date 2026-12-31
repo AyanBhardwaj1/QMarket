@@ -1,5 +1,5 @@
 // A small SVG chart library: line and multi-line charts with bands, markers, reference
-// lines, a hover crosshair and tooltip; histograms; column charts; heatmaps. Charts
+// lines, a hover crosshair and tooltip; histograms; column charts; square and grid heatmaps. Charts
 // redraw on resize with ResizeObserver and colour themselves through CSS classes
 // (c-s1, c-s2, c-own, c-other, c-text), so they follow the light and dark themes.
 
@@ -823,6 +823,97 @@ export function heatmap(container, opts) {
     h('div', { class: 'table-wrap' }, h('table', { class: 'table table-compact' },
       h('thead', null, h('tr', null, h('th', { scope: 'col', text: '' }), O.labels.map((l) => h('th', { scope: 'col', class: 'num', text: l })))),
       h('tbody', null, rows)))));
+  return { el: root, update() { obs.force(); } };
+}
+
+/* ---------------- Grid heatmap ---------------- */
+/**
+ * gridHeatmap(container, { xLabels, yLabels, matrix, counts, xTitle, yTitle, format, valueName, bound, highlight,
+ *   scaleNote, ariaLabel })
+ * A rectangular grid of values over two parameters (rows = y, columns = x), coloured on the same diverging
+ * blue/neutral/orange scale as heatmap(), symmetric around zero with |v| <= bound. Missing cells (null) are
+ * left blank. highlight: {row, col} outlines one cell. With one row, yLabels is [''] and yTitle empty.
+ */
+export function gridHeatmap(container, opts) {
+  const O = opts;
+  const fmtV = O.format || ((v) => F.num(v, 2));
+  const vals = O.matrix.flat().filter(finite);
+  const bound = O.bound || Math.max(0.01, ...vals.map((v) => Math.abs(v)));
+  const root = h('div', { class: 'chart' });
+  const plotEl = h('div', { style: { position: 'relative', overflowX: 'auto', maxWidth: '100%' } });
+  const tip = h('div', { class: 'chart-tip' });
+  plotEl.appendChild(tip);
+  const scale = h('div', { class: 'scale-legend' },
+    h('span', { text: fmtV(-bound) }),
+    h('span', { class: 'scale-bar', style: { background: 'linear-gradient(90deg, var(--s1), color-mix(in oklab, var(--s1) 8%, var(--card)), var(--card-3), color-mix(in oklab, var(--s2) 8%, var(--card)), var(--s2))' }, 'aria-hidden': 'true' }),
+    h('span', { text: fmtV(bound) }),
+    O.scaleNote ? h('span', { text: O.scaleNote }) : null);
+  root.append(plotEl, scale);
+  container.appendChild(root);
+  const fill = (v) => {
+    if (!finite(v)) return 'var(--card-2)';
+    const t = Math.min(1, Math.abs(v) / bound);
+    return `color-mix(in oklab, ${v >= 0 ? 'var(--s2)' : 'var(--s1)'} ${Math.round(6 + t * 86)}%, var(--card-3))`;
+  };
+  const textCol = (v) => (Math.abs(v) / bound < 0.55 ? 'var(--text)' : v >= 0 ? '#1a0a02' : '#ffffff');
+  const nx = O.xLabels.length, ny = O.yLabels.length;
+  function draw(W) {
+    const yt = O.yTitle ? 20 : 0;
+    const lw = Math.ceil(Math.max(0, ...O.yLabels.map((s) => textWidth(s))) + 10) + yt;
+    const avail = Math.max(60, W - lw - 8);
+    const cw = Math.max(30, Math.min(84, Math.floor(avail / nx)));
+    const ch = Math.max(28, Math.min(44, Math.round(cw * 0.62)));
+    const mt = 4, mb = 22 + (O.xTitle ? 20 : 0);
+    const Wt = lw + cw * nx + 8, Ht = mt + ch * ny + mb;
+    const g = svg('svg', { width: Wt, height: Ht, viewBox: `0 0 ${Wt} ${Ht}`, role: 'img', 'aria-label': O.ariaLabel || 'Heatmap', style: { width: Wt + 'px', maxWidth: 'none', display: 'block' } });
+    O.yLabels.forEach((lab, i) => {
+      g.appendChild(svg('text', { class: 'tick-label', x: lw - 8, y: mt + i * ch + ch / 2 + 4, 'text-anchor': 'end', text: lab }));
+    });
+    let lastR = -Infinity;
+    O.xLabels.forEach((lab, j) => {
+      const cx = lw + j * cw + cw / 2, w = textWidth(lab);
+      if (cx - w / 2 < lastR + 4) return;
+      lastR = cx + w / 2;
+      g.appendChild(svg('text', { class: 'tick-label', x: cx, y: mt + ny * ch + 16, 'text-anchor': 'middle', text: lab }));
+    });
+    if (O.xTitle) g.appendChild(svg('text', { class: 'axis-title', x: lw + (cw * nx) / 2, y: Ht - 4, 'text-anchor': 'middle', text: O.xTitle }));
+    if (O.yTitle) {
+      const cy = mt + (ch * ny) / 2;
+      g.appendChild(svg('text', { class: 'axis-title', x: 12, y: cy, 'text-anchor': 'middle', transform: `rotate(-90 12 ${cy})`, text: O.yTitle }));
+    }
+    const showText = cw >= 40;
+    for (let i = 0; i < ny; i++) {
+      for (let j = 0; j < nx; j++) {
+        const v = O.matrix[i] ? O.matrix[i][j] : null;
+        const x = lw + j * cw, y = mt + i * ch;
+        const hl = O.highlight && O.highlight.row === i && O.highlight.col === j;
+        const r = svg('rect', { class: 'cell', x, y, width: cw, height: ch, rx: 3, style: { fill: fill(v) } });
+        r.addEventListener('pointerenter', () => {
+          clear(tip);
+          const head = [O.xTitle ? `${O.xTitle} ${O.xLabels[j]}` : O.xLabels[j], O.yTitle ? `${O.yTitle} ${O.yLabels[i]}` : null].filter(Boolean).join(', ');
+          tip.appendChild(h('div', { class: 'tip-head', text: head }));
+          tip.appendChild(h('div', { class: 'tip-row' }, h('span', { text: O.valueName || 'Value' }), h('b', { text: finite(v) ? fmtV(v) : 'Not run' })));
+          const n = O.counts && O.counts[i] ? O.counts[i][j] : null;
+          if (finite(n) && n > 1) tip.appendChild(h('div', { class: 'tip-row' }, h('span', { text: 'Average of' }), h('b', { text: F.plural(n, 'configuration') })));
+          if (hl) tip.appendChild(h('div', { class: 'tip-row', text: O.highlightNote || 'Best' }));
+          placeTip(tip, plotEl, x + cw / 2, y + ch / 2, Wt);
+        });
+        r.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+        g.appendChild(r);
+        if (showText && finite(v)) g.appendChild(svg('text', { class: 'cell-label', x: x + cw / 2, y: y + ch / 2 + 4, 'text-anchor': 'middle', style: { fill: textCol(v) }, text: fmtV(v) }));
+        if (hl) g.appendChild(svg('rect', { x: x + 1.5, y: y + 1.5, width: cw - 3, height: ch - 3, rx: 3, fill: 'none', style: { stroke: 'var(--text)', strokeWidth: 2.5 }, 'pointer-events': 'none' }));
+      }
+    }
+    const old = plotEl.querySelector('svg');
+    if (old) old.replaceWith(g); else plotEl.insertBefore(g, tip);
+  }
+  const obs = observe(root, draw);
+  const head = [h('th', { scope: 'col', text: O.yTitle ? `${O.yTitle} by ${O.xTitle || ''}`.trim() : (O.xTitle || '') })];
+  O.xLabels.forEach((l) => head.push(h('th', { scope: 'col', class: 'num', text: l })));
+  const rows = O.yLabels.map((lab, i) => h('tr', null, h('th', { scope: 'row', text: lab || O.valueName || 'Value' }),
+    O.xLabels.map((_, j) => h('td', { class: 'num', text: finite(O.matrix[i] && O.matrix[i][j]) ? fmtV(O.matrix[i][j]) : F.NA }))));
+  root.appendChild(h('details', { class: 'chart-table' }, h('summary', { text: 'Data table' }),
+    h('div', { class: 'table-wrap' }, h('table', { class: 'table table-compact' }, h('thead', null, h('tr', null, head)), h('tbody', null, rows)))));
   return { el: root, update() { obs.force(); } };
 }
 
