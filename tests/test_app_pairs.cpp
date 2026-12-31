@@ -160,6 +160,12 @@ TEST_CASE("app/pairs: demo scan and backtest of the share-class pair") {
   const Json bt = fx.ok("/api/pairs/backtest", R"({"dataset": "demo", "a": "HLTH-2", "b": "HLTH-1"})");
   CHECK(all_finite(bt));
   const Json& st = bt["stats"];
+  // HLTH-2 carries the planted basis (AR(1), phi 0.92): modelled against
+  // HLTH-1 it is recovered, and the edge survives deflation for 66 pairs.
+  CHECK(bt["y"].as_string() == "HLTH-2");
+  CHECK_NEAR(bt["phi"].as_number(), 0.92, 0.03);
+  CHECK(st["sharpe_ci"].at(0).as_number() > 0.0);
+  CHECK(st["dsr"].as_number() > 0.95);
   for (const char* k : {"sharpe", "sortino", "cagr", "ann_vol", "max_drawdown", "psr", "dsr"}) {
     REQUIRE(st[k].is_number());
     CHECK(std::isfinite(st[k].as_number()));
@@ -192,13 +198,22 @@ TEST_CASE("app/pairs: backtest responds to trials, costs and calibration") {
   const Json base = fx.ok("/api/pairs/backtest", pair + "}");
   const Json& st = base["stats"];
   CHECK(all_finite(base));
-  CHECK(st["trades"].as_int() > 5);
+  CHECK(st["trades"].as_int() >= 3);  // about five 2-sigma excursions are expected in 450 days
   CHECK(st["sharpe"].as_number() > 0.5);  // the planted spread reverts quickly
   CHECK_EQ(base["equity"]["dates"].size(), std::size_t{450});
   CHECK_EQ(st["days"].as_int(), 449);
-  // The Kalman hedge ratio is in price units: d(S3)/d(S1) = 1.5 S3 / S1 for the planted pair.
-  const Dataset& ds = *fx.ws->dataset(id);
-  CHECK_REL(base["hedge_ratio"]["values"].at(449).as_number(), 1.5 * ds.prices[3].back() / ds.prices[1].back(), 0.15);
+  // S3 is built from S1, so S3 is modelled against S1, and the model recovers
+  // the planted log-price spread: elasticity 1.5, half-life 5 days.
+  CHECK(base["y"].as_string() == "S3");
+  CHECK(base["x"].as_string() == "S1");
+  CHECK(base["direction_loglik"]["a_on_b"].as_number() > base["direction_loglik"]["b_on_a"].as_number());
+  CHECK_NEAR(base["hedge_ratio"]["values"].at(449).as_number(), 1.5, 0.1);
+  CHECK_NEAR(base["half_life"].as_number(), 5.0, 1.5);
+  // The order the legs are given in does not matter.
+  const Json swapped = fx.ok("/api/pairs/backtest", R"({"dataset": ")" + id + R"(", "a": "S1", "b": "S3", "calibration_days": 250})");
+  CHECK(swapped["y"].as_string() == "S3");
+  CHECK_EQ(swapped["stats"]["sharpe"].as_number(), st["sharpe"].as_number());
+  CHECK_EQ(swapped["phi"].as_number(), base["phi"].as_number());
   // n_trials defaults to all pairs of the dataset; more trials deflate more.
   const Json fifteen = fx.ok("/api/pairs/backtest", pair + R"(, "n_trials": 15})");
   CHECK_EQ(fifteen["stats"]["dsr"].as_number(), st["dsr"].as_number());

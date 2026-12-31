@@ -10,7 +10,11 @@
 // alone, so the response carries the Bonferroni threshold 0.05 / m and
 // Benjamini-Hochberg q-values. The tests are independent and run in parallel.
 //
-// Backtest: statarb::run_kalman_pairs in latent-spread mode. The spread model
+// Backtest: statarb::run_kalman_pairs in latent-spread mode on log prices
+// (1$ of y against beta $ of x). The model regresses y on x and treats x as
+// moving on its own, so both directions are fitted on the calibration window
+// and the one with the higher joint likelihood p(y | x) p(x) is used, x a
+// Gaussian random walk. The spread model
 // is fitted by maximum likelihood on the first calibration_days (no trading),
 // then re-estimated every recalibrate_days on a trailing window, so every
 // trading signal uses only past data. Statistics cover the trading period
@@ -55,6 +59,37 @@ struct PairResult {
   double corr = 0, stat = 0, pvalue = 1, hedge = 0, half_life = NAN, hurst = NAN, qvalue = 1;
   std::string error;
 };
+
+// Gaussian random walk with drift, at its maximum-likelihood variance.
+double random_walk_loglik(const Vector& x) {
+  const std::size_t n = x.size();
+  double m = 0.0, v = 0.0;
+  for (std::size_t t = 1; t < n; ++t) m += x[t] - x[t - 1];
+  m /= static_cast<double>(n - 1);
+  for (std::size_t t = 1; t < n; ++t) v += (x[t] - x[t - 1] - m) * (x[t] - x[t - 1] - m);
+  v = std::max(v / static_cast<double>(n - 1), 1e-300);
+  return -0.5 * static_cast<double>(n - 1) * (std::log(2.0 * M_PI * v) + 1.0);
+}
+
+// Which leg the spread model should regress on which. The model treats the
+// regressor as moving on its own; if the regressor itself carries the spread,
+// the fitted spread is a different, far more persistent object. Both
+// directions are fitted on the calibration window only (no look-ahead), and
+// p(y | x) p(x), with a random-walk marginal for x, makes them comparable.
+struct Direction {
+  bool a_on_b = true;
+  double ll_a_on_b = 0.0, ll_b_on_a = 0.0;
+};
+
+Direction choose_direction(const Vector& pa, const Vector& pb, std::size_t calibration) {
+  Vector la(calibration), lb(calibration);
+  for (std::size_t t = 0; t < calibration; ++t) la[t] = std::log(pa[t]), lb[t] = std::log(pb[t]);
+  Direction d;
+  d.ll_a_on_b = stats::fit_spread_model(la, lb).loglik + random_walk_loglik(lb);
+  d.ll_b_on_a = stats::fit_spread_model(lb, la).loglik + random_walk_loglik(la);
+  d.a_on_b = !(d.ll_b_on_a > d.ll_a_on_b);
+  return d;
+}
 
 }  // namespace
 
@@ -207,14 +242,21 @@ Json pairs_backtest_report(const Json& req, const Workspace& ws) {
   cfg.exit_z = exit;
   cfg.stop_z = stop;
   cfg.cost_bps = cost_bps;
-  const Vector& y = ds.prices[*ia];
-  const Vector& x = ds.prices[*ib];
+  cfg.log_prices = true;  // the scan's relationship is in log prices too
+  for (const auto i : {*ia, *ib})
+    for (const double v : ds.prices[i])
+      if (!(v > 0.0)) svc::value_error(i == *ia ? "a" : "b", "prices must be positive for a pairs backtest");
   statarb::PairsResult res;
+  Direction dir;
   try {
-    res = statarb::run_kalman_pairs(y, x, cfg);
+    dir = choose_direction(ds.prices[*ia], ds.prices[*ib], calibration);
+    const std::size_t iy = dir.a_on_b ? *ia : *ib, ix = dir.a_on_b ? *ib : *ia;
+    res = statarb::run_kalman_pairs(ds.prices[iy], ds.prices[ix], cfg);
   } catch (const std::exception& e) {
     svc::value_error("a", std::string("the spread model could not be estimated for this pair: ") + e.what());
   }
+  const std::string& ysym = dir.a_on_b ? a : b;
+  const std::string& xsym = dir.a_on_b ? b : a;
 
   // Out-of-sample returns: backtest.returns[t] is earned on day t + 1 by the
   // position decided at the close of day t; trading starts at `calibration`.
@@ -254,7 +296,14 @@ Json pairs_backtest_report(const Json& req, const Workspace& ws) {
   const double phi = res.spread_model.phi;
   Json notes = Json::array();
   if (res.n_trades == 0)
-    notes.push_back("No trades were triggered: the spread never moved beyond entry_z after calibration.");
+    notes.push_back("No trades were triggered: the spread never moved beyond the entry band after calibration.");
+  {
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "%.1f", std::fabs(dir.ll_a_on_b - dir.ll_b_on_a));
+    notes.push_back("The model follows " + ysym + " against " + xsym +
+                    ": on the calibration window that direction describes the pair better (log-likelihood higher by " +
+                    buf + "). The reference leg should be the one that moves on its own.");
+  }
   notes.push_back("The first " + std::to_string(calibration) +
                   " days calibrate the model and are excluded from the statistics; " +
                   (recal ? "the model is then re-estimated every " + std::to_string(recal) + " days on past data only."
@@ -267,6 +316,12 @@ Json pairs_backtest_report(const Json& req, const Workspace& ws) {
   Json out = Json::object();
   out["a"] = a;
   out["b"] = b;
+  out["y"] = ysym;  // the spread is y - alpha - beta x, in log prices
+  out["x"] = xsym;
+  Json dll = Json::object();
+  dll["a_on_b"] = num(dir.ll_a_on_b);
+  dll["b_on_a"] = num(dir.ll_b_on_a);
+  out["direction_loglik"] = std::move(dll);
   out["stats"] = std::move(stj);
   out["equity"] = svc::series_json(dates, equity);
   out["spread_z"] = svc::series_json(dates, z);
