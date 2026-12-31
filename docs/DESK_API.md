@@ -15,7 +15,11 @@ the same way.
 * **Errors.** Any non-2xx response has the body
   `{"error": {"code": "<id>", "message": "<human readable>"}}`, where code is one of
   `bad_request`, `not_found`, `conflict`, `unprocessable`, `forbidden`, `payload_too_large`,
-  `method_not_allowed` and `internal`. Validation messages name the offending field.
+  `method_not_allowed` and `internal`. The transport layer can also return
+  `request_timeout` (408), `unsupported_media_type` (415), `upgrade_required` (426),
+  `headers_too_large` (431), `not_implemented` (501), `unavailable` (503) and
+  `http_version_not_supported` (505). Validation messages name the offending field, with its
+  path (for example `legs[2].strike`).
 * **Series.** Charted time series are `{"dates": [...], "values": [...]}`, downsampled to at
   most 1,000 points where the response says so, always keeping the first and last point.
 * **Weights.** An object `{symbol: weight}`. On input, weights are normalised to sum to 1
@@ -225,8 +229,9 @@ Response:
   volatility of the Heston price.
 
 ### `POST /api/options/implied_vol`
-Request: `{"type", "price", "spot", "strike", "days", "rate", "dividend"}`. Response:
-`{"implied_vol": 0.231}`; a price outside the no-arbitrage bounds is a 422.
+Request: `{"type", "price", "spot", "strike", "days", "rate", "dividend", "style": "european|american"}`.
+Response: `{"implied_vol": 0.231}`. A price outside the no-arbitrage bounds for the style is
+a 422. American prices are inverted on the 1,001-step Leisen–Reimer tree with Brent's method.
 
 ### `POST /api/options/strategy`
 Request:
@@ -245,7 +250,7 @@ Response:
 ```json
 {"net_premium": -250.0, "legs": [{"index", "price", "cost", "greeks": {}}],
  "grid": {"prices": [], "expiry_pnl": [], "horizon_pnl": [], "today_pnl": []},
- "horizon_days": 30, "breakevens": [103.1],
+ "horizon_days": 30, "expiry_days": 30, "breakevens": [103.1],
  "max_profit": 500.0, "max_loss": -250.0, "profit_unbounded": false, "loss_unbounded": false,
  "greeks": {"delta", "gamma", "vega", "theta"}, "prob_profit": 0.41, "expected_pnl": 12.0}
 ```
@@ -253,6 +258,11 @@ Response:
   multiplier.
 * The probability uses 200,000 simulated terminal prices at H under the chosen model, with
   risk-neutral drift.
+* `expiry_days` is the earliest option expiry E. An `eval_days` after E is a 422, because the
+  P&L after an expiry depends on the path.
+* Stock legs count `quantity` lots of `multiplier` shares.
+* Leg Greeks are position Greeks: delta in shares, vega and theta in currency.
+* The Student-t model has unit variance and the same drift (`dof`, default 4).
 
 ### `POST /api/options/smile`
 Request: `{"spot", "days", "rate", "dividend", "quotes": [{"strike": 90, "iv": 0.28}, {"strike": 100, "price": 3.1, "type": "call"}]}`.
@@ -263,8 +273,14 @@ Response:
 {"forward": 100.3, "svi": {"a", "b", "rho", "m", "sigma"}, "rmse_vol": 0.002,
  "points": [{"strike", "iv", "fitted_iv"}], "curve": [{"strike", "iv"}],
  "density": [{"strike", "pdf"}], "butterfly": {"arbitrage_free": true, "min_g": 0.12, "at_strike": 130.0},
- "atm_vol": 0.22, "skew_25d": -0.04}
+ "atm_vol": 0.22, "skew_25d": 0.04}
 ```
+* `skew_25d` is the 25-delta put vol minus the 25-delta call vol (Black forward deltas), so a
+  typical equity skew is positive.
+* `density` is the closed form p(K) = g(k)·φ(d₋)/(K√w) with Durrleman's g. It is exactly the
+  Breeden–Litzenberger density of the fitted smile, and it is negative where the fit has
+  butterfly arbitrage.
+* A quote given as `price` needs `type`.
 
 ## Pairs
 
@@ -301,11 +317,16 @@ Response:
 ```json
 {"params": {"eta", "gamma", "epsilon", "sigma", "kappa"},
  "schedule": {"t": [], "holdings": [], "trades": []},
- "expected_cost": 15000, "cost_sd": 9000, "cost_bps": 15.0,
- "twap": {"expected_cost", "cost_sd", "cost_bps"},
+ "expected_cost": 15000, "cost_sd": 9000, "cost_bps": 15.0, "cost_sd_bps": 9.0,
+ "twap": {"expected_cost", "cost_sd", "cost_bps", "cost_sd_bps"},
  "frontier": [{"risk_aversion", "expected_cost", "cost_sd"}],
  "max_participation": 0.08, "half_life_periods": 4.1, "notes": []}
 ```
+* For a buy, `schedule.holdings` and `schedule.trades` are negative (shares still to buy);
+  costs are always positive.
+* `half_life_periods` is null for TWAP (κ = 0).
+* If κT > 700, the hyperbolic functions overflow; the request is a 422 suggesting a lower
+  risk aversion or a shorter horizon.
 
 ## Arena (live simulated market)
 
@@ -315,7 +336,7 @@ Request: `{"scenario": "calm|normal|volatile|news", "seed": 123, "duration_s": 3
 3,600.
 
 Response (201):
-`{"id": "a1b2c3", "ws": "/ws/arena/a1b2c3", "config": {"scenario", "seed", "duration_s", "tick_size": 0.01, "lot_shares": 100, "maker_rebate_ticks": 0.2, "taker_fee_ticks": 0.3, "limits": {"max_position": 100, "max_order_qty": 50, "max_open_orders": 20}}}`
+`{"id": "3f9c2a7be104", "ws": "/ws/arena/3f9c2a7be104", "config": {"scenario", "seed", "duration_s", "tick_size": 0.01, "lot_shares": 100, "maker_rebate_ticks": 0.2, "taker_fee_ticks": 0.3, "limits": {"max_position": 100, "max_order_qty": 50, "max_open_orders": 20}}}`
 
 ### `GET /api/arena/sessions/:id`
 `{"id", "state": "waiting|running|paused|ended", "t", "report": null | {...}}`
@@ -345,7 +366,7 @@ Server to client:
 * `{"type": "ack", "client_id", "order_id", "status": "resting|filled|partial|cancelled", "filled"}`
 * `{"type": "fill", "order_id", "client_id", "side": "buy|sell", "price", "qty", "liquidity": "maker|taker", "t"}`
 * `{"type": "cancelled", "order_id", "qty"}`
-* `{"type": "reject", "client_id", "reason": "position_limit|order_size|open_orders|bad_price|post_only_would_cross|unknown_order|session_ended"}`
+* `{"type": "reject", "client_id", "reason": "position_limit|order_size|open_orders|bad_price|post_only_would_cross|unknown_order|session_ended|bad_request"}`
 * `{"type": "end", "report": {"pnl", "fills", "volume", "maker_share", "edge_ticks", "markouts": {"1": x, "5": x, "30": x}, "max_abs_position", "max_drawdown", "bot": {"pnl", "fills"} | null, "fair_value": {"t": [], "value": []}, "mid": {"t": [], "value": []}, "fills_list": [{"t", "side", "price", "qty", "liquidity"}], "insights": ["..."]}}`
 
   Markouts are average signed mid moves in ticks per lot, positive in the player's favour.
@@ -358,3 +379,28 @@ Client to server:
 
 Orders reach the book after a simulated latency of 50 ms. The session ends when the clock
 reaches `duration_s` or on `end`.
+
+Session rules:
+* **Order validation.**
+  * `kind` defaults to `limit`.
+  * A limit price must be an integer tick within 1,000 ticks of the mid (`bad_price`).
+  * The position limit counts open and in-flight orders on the same side, and rejects only
+    orders that would take |exposure| past the limit.
+  * `flatten` is exempt from the order-size limit.
+  * Malformed messages, unknown types and frames over 8 KiB are rejected with `bad_request`.
+  * `client_id` is echoed when it is a string of up to 64 characters or a number.
+* **Acknowledgement statuses.**
+  * `partial` means some lots filled and the rest rests.
+  * IOC and market orders that do not fill completely are acknowledged as `cancelled`,
+    followed by a `cancelled` message with the remaining quantity.
+  * A crossing post-only order is rejected with `post_only_would_cross` when it reaches the
+    book. Fills follow their acknowledgement.
+* **Extra ticks.** One is sent right after `hello`, after each control command, about once a
+  second while waiting or paused, and once with `state: "ended"` just before `end`.
+* **Connections.** Dropping the WebSocket pauses a running session, and reconnecting resumes
+  it; an explicit pause survives a reconnect. A newer connection replaces the old one, which
+  is closed with code 4000.
+* **Leaderboard.** Only sessions that ran to completion or were ended by the player, with at
+  least one fill, are ranked.
+* **Report.** Values with no data are 0; `bot` is null when the bot is off. `fair_value` and
+  `mid` are sampled every simulated second.

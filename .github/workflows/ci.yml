@@ -38,3 +38,5 @@ jobs:
           for app in build/qm_pricing build/qm_statarb build/qm_risk; do
             if [ -x "$app" ]; then "$app" > /dev/null; fi
           done
+      - name: Desk self-test (server, services and embedded interface over loopback)
+        run: ./build/qmarket_desk --check

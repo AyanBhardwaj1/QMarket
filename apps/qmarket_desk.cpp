@@ -1,0 +1,333 @@
+// QMarket Desk: a local, private quantitative workstation.
+//
+// One executable: an HTTP/1.1 + WebSocket server (qm::net), the Desk services
+// (qm::app) and the browser interface, embedded at build time. Everything
+// runs on this machine; the server binds to the loopback interface unless
+// --host says otherwise, and workspace data lives in --data-dir.
+//
+//   qmarket_desk                      serve on http://127.0.0.1:8740
+//   qmarket_desk --port 0 --open      ephemeral port, open the browser
+//   qmarket_desk --check              self-test every service and exit
+//
+// See docs/DESK_PRD.md for the product and docs/DESK_API.md for the API.
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "qm/app/api.hpp"
+#include "qm/app/arena.hpp"
+#include "qm/app/workspace.hpp"
+#include "qm/net/assets.hpp"
+#include "qm/net/http_server.hpp"
+
+namespace fs = std::filesystem;
+using qm::net::HttpRequest;
+using qm::net::HttpResponse;
+using qm::net::Json;
+
+namespace {
+
+qm::net::HttpServer* g_server = nullptr;
+
+extern "C" void on_signal(int) {
+  if (g_server) g_server->request_stop();
+}
+
+struct Options {
+  std::string host = "127.0.0.1";
+  int port = 8740;
+  fs::path data_dir;
+  fs::path web_root;
+  unsigned threads = 0;
+  bool open_browser = false;
+  bool verbose = false;
+  bool check = false;
+};
+
+[[noreturn]] void usage(int code) {
+  std::fprintf(code ? stderr : stdout,
+               "QMarket Desk %s: a local quantitative workstation\n\n"
+               "usage: qmarket_desk [options]\n"
+               "  --host ADDR       interface to bind (default 127.0.0.1)\n"
+               "  --port N          port, 0 for any free port (default 8740)\n"
+               "  --data-dir DIR    workspace folder (default $QMARKET_HOME or ~/.qmarket)\n"
+               "  --web-root DIR    serve the interface from DIR instead of the embedded copy\n"
+               "  --threads N       worker threads (default: number of cores, at least 2)\n"
+               "  --open            open the interface in the default browser\n"
+               "  --verbose         log every request\n"
+               "  --check           start, exercise every service over HTTP, report and exit\n"
+               "  --version, --help\n",
+               qm::app::kDeskVersion);
+  std::exit(code);
+}
+
+fs::path default_data_dir() {
+  if (const char* h = std::getenv("QMARKET_HOME"); h && *h) return h;
+  if (const char* home = std::getenv("HOME"); home && *home) return fs::path(home) / ".qmarket";
+  return fs::current_path() / "qmarket-data";
+}
+
+Options parse_args(int argc, char** argv) {
+  Options o;
+  auto need = [&](int& i) -> std::string {
+    if (i + 1 >= argc) {
+      std::fprintf(stderr, "qmarket_desk: %s needs a value\n", argv[i]);
+      usage(2);
+    }
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    try {
+      if (a == "--host") o.host = need(i);
+      else if (a == "--port") o.port = std::stoi(need(i));
+      else if (a == "--data-dir") o.data_dir = need(i);
+      else if (a == "--web-root") o.web_root = need(i);
+      else if (a == "--threads") o.threads = static_cast<unsigned>(std::stoul(need(i)));
+      else if (a == "--open") o.open_browser = true;
+      else if (a == "--verbose") o.verbose = true;
+      else if (a == "--check") o.check = true;
+      else if (a == "--version") {
+        std::printf("qmarket_desk %s\n", qm::app::kDeskVersion);
+        std::exit(0);
+      } else if (a == "--help" || a == "-h") usage(0);
+      else {
+        std::fprintf(stderr, "qmarket_desk: unknown option %s\n", a.c_str());
+        usage(2);
+      }
+    } catch (const std::logic_error&) {
+      std::fprintf(stderr, "qmarket_desk: invalid value for %s\n", a.c_str());
+      usage(2);
+    }
+  }
+  if (o.port < 0 || o.port > 65535) {
+    std::fprintf(stderr, "qmarket_desk: port out of range\n");
+    usage(2);
+  }
+  if (o.data_dir.empty()) o.data_dir = default_data_dir();
+  return o;
+}
+
+bool is_loopback(const std::string& host) {
+  return host == "127.0.0.1" || host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
+}
+
+// ---------------------------------------------------------------------------
+// --check: a blocking loopback client, used only by the self-test.
+// ---------------------------------------------------------------------------
+
+struct ClientResponse {
+  int status = 0;
+  std::string body;
+};
+
+ClientResponse http_call(std::uint16_t port, const std::string& method, const std::string& path,
+                         const std::string& body = {}) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) throw std::runtime_error("socket() failed");
+  timeval tv{};
+  tv.tv_sec = 30;
+  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
+    ::close(fd);
+    throw std::runtime_error("connect() failed");
+  }
+  std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                    "\r\nConnection: close\r\n";
+  if (!body.empty())
+    req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  req += "\r\n" + body;
+  for (std::size_t off = 0; off < req.size();) {
+    const ssize_t n = ::send(fd, req.data() + off, req.size() - off, 0);
+    if (n <= 0) break;
+    off += static_cast<std::size_t>(n);
+  }
+  std::string raw;
+  char buf[16384];
+  for (;;) {
+    const ssize_t n = ::recv(fd, buf, sizeof buf, 0);
+    if (n <= 0) break;
+    raw.append(buf, static_cast<std::size_t>(n));
+  }
+  ::close(fd);
+  ClientResponse r;
+  if (raw.size() > 12 && raw.compare(0, 5, "HTTP/") == 0) r.status = std::atoi(raw.c_str() + 9);
+  const std::size_t hdr_end = raw.find("\r\n\r\n");
+  if (hdr_end != std::string::npos) r.body = raw.substr(hdr_end + 4);
+  return r;
+}
+
+int run_check(std::uint16_t port, bool have_ui) {
+  struct Probe {
+    const char* name;
+    const char* method;
+    const char* path;
+    std::string body;
+  };
+  const std::vector<Probe> probes = {
+      {"health", "GET", "/api/health", {}},
+      {"datasets", "GET", "/api/datasets", {}},
+      {"dataset detail", "GET", "/api/datasets/demo", {}},
+      {"portfolios", "GET", "/api/portfolios", {}},
+      {"risk", "POST", "/api/risk",
+       R"({"dataset":"demo","weights":{"TECH-1":0.3,"BOND-AGG":0.4,"GOLD-SPOT":0.3},"confidence":0.99})"},
+      {"optimise", "POST", "/api/optimize", R"({"dataset":"demo","methods":["min_variance_long_only","hrp"]})"},
+      {"plan", "POST", "/api/plan",
+       R"({"initial":10000,"monthly_contribution":500,"years":20,"paths":2000,)"
+       R"("model":{"type":"parametric","annual_return":0.06,"annual_vol":0.14,"dof":5}})"},
+      {"option price", "POST", "/api/options/price",
+       R"({"type":"call","style":"american","spot":100,"strike":105,"days":90,"rate":0.04,"dividend":0.01,"vol":0.25})"},
+      {"option strategy", "POST", "/api/options/strategy",
+       R"({"spot":100,"rate":0.04,"vol":0.25,"legs":[{"instrument":"call","side":"long","quantity":1,"strike":100,"days":30},)"
+       R"({"instrument":"call","side":"short","quantity":1,"strike":110,"days":30}]})"},
+      {"pairs scan", "POST", "/api/pairs/scan", R"({"dataset":"demo","max_results":5})"},
+      {"execution", "POST", "/api/execution/plan",
+       R"({"side":"sell","shares":200000,"price":50,"adv":2000000,"daily_vol":0.02,"spread_bps":5,"days":2,"periods":20,"risk_aversion":1e-6})"},
+      {"arena", "POST", "/api/arena/sessions", R"({"scenario":"normal","duration_s":60,"seed":7})"},
+      {"leaderboard", "GET", "/api/arena/leaderboard", {}},
+  };
+  int failures = 0;
+  for (const auto& p : probes) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ClientResponse r;
+    std::string err;
+    try {
+      r = http_call(port, p.method, p.path, p.body);
+    } catch (const std::exception& e) {
+      err = e.what();
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    bool ok = err.empty() && r.status >= 200 && r.status < 300;
+    if (ok) {
+      try {
+        (void)Json::parse(r.body);
+      } catch (const std::exception& e) {
+        ok = false;
+        err = std::string("invalid JSON: ") + e.what();
+      }
+    } else if (err.empty()) {
+      err = "HTTP " + std::to_string(r.status) + " " + r.body.substr(0, 200);
+    }
+    std::printf("  %-4s %-16s %-24s %8.1f ms  %s\n", ok ? "ok" : "FAIL", p.name, p.path, ms,
+                ok ? "" : err.c_str());
+    failures += ok ? 0 : 1;
+  }
+  const ClientResponse ui = http_call(port, "GET", "/");
+  const bool ui_ok = ui.status == 200 && (!have_ui || ui.body.find("<html") != std::string::npos ||
+                                          ui.body.find("<!DOCTYPE") != std::string::npos ||
+                                          ui.body.find("<!doctype") != std::string::npos);
+  std::printf("  %-4s %-16s %-24s %s\n", ui_ok ? "ok" : "FAIL", "interface", "/",
+              have_ui ? "embedded" : "not embedded in this build");
+  failures += ui_ok ? 0 : 1;
+  std::printf("%s: %d of %zu checks failed\n", failures ? "FAILED" : "PASSED", failures, probes.size() + 1);
+  return failures ? 1 : 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Options opt = parse_args(argc, argv);
+  if (opt.check) {
+    // Self-test in a throwaway workspace on an ephemeral port.
+    opt.port = 0;
+    opt.host = "127.0.0.1";
+    opt.data_dir = fs::temp_directory_path() / ("qmarket-check-" + std::to_string(::getpid()));
+  }
+
+  try {
+    fs::create_directories(opt.data_dir);
+    qm::app::Workspace workspace(opt.data_dir);
+    qm::app::ArenaManager arena(opt.data_dir);
+
+    qm::net::Router router;
+    const auto started = std::chrono::steady_clock::now();
+    router.get("/api/health", [&](const HttpRequest&) {
+      Json j = Json::object();
+      j["ok"] = true;
+      j["version"] = qm::app::kDeskVersion;
+      j["uptime_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+      j["data_dir"] = opt.data_dir.string();
+      return HttpResponse::json(j);
+    });
+    qm::app::register_workspace_routes(router, workspace);
+    qm::app::register_analytics_routes(router, workspace);
+    qm::app::register_options_routes(router);
+    qm::app::register_execution_routes(router);
+    arena.register_routes(router);
+
+    qm::net::ServerConfig cfg;
+    cfg.host = opt.host;
+    cfg.port = static_cast<std::uint16_t>(opt.port);
+    cfg.threads = opt.threads;
+    cfg.web_root = opt.web_root;
+    cfg.assets = qm::net::embedded_web_assets();
+    if (opt.verbose) cfg.log = [](std::string_view line) { std::cerr << line << '\n'; };
+
+    qm::net::HttpServer server(cfg, router);
+    server.start();
+    g_server = &server;
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    const bool have_ui = !opt.web_root.empty() || !cfg.assets.empty();
+    const std::string shown_host = opt.host.find(':') != std::string::npos ? "[" + opt.host + "]" : opt.host;
+    const std::string url = "http://" + shown_host + ":" + std::to_string(server.port()) + "/";
+
+    if (opt.check) {
+      std::printf("QMarket Desk %s self-test on %s\n", qm::app::kDeskVersion, url.c_str());
+      const int rc = run_check(server.port(), have_ui);
+      server.stop();
+      arena.shutdown();
+      g_server = nullptr;
+      std::error_code ec;
+      fs::remove_all(opt.data_dir, ec);
+      return rc;
+    }
+
+    std::printf("QMarket Desk %s\n  interface  %s\n  workspace  %s\n", qm::app::kDeskVersion, url.c_str(),
+                opt.data_dir.string().c_str());
+    if (!have_ui) std::printf("  note       the interface is not embedded in this build; use --web-root\n");
+    if (!is_loopback(opt.host))
+      std::printf("  warning    listening on %s: other machines on your network can reach this server\n",
+                  opt.host.c_str());
+    std::printf("  press Ctrl+C to stop\n");
+    std::fflush(stdout);
+
+    if (opt.open_browser) {
+#if defined(__APPLE__)
+      const std::string cmd = "open '" + url + "' >/dev/null 2>&1 &";
+#else
+      const std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
+#endif
+      if (std::system(cmd.c_str()) != 0) std::printf("  open %s in your browser\n", url.c_str());
+    }
+
+    server.wait();
+    g_server = nullptr;
+    arena.shutdown();
+    std::printf("stopped\n");
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "qmarket_desk: %s\n", e.what());
+    return 1;
+  }
+  return 0;
+}

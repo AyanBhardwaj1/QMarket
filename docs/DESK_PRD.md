@@ -115,7 +115,9 @@ pricing options, testing trading ideas and practising trading in a live simulate
   * the probability of running out of money;
   * the distribution of final wealth;
   * the cost of fees in final wealth;
-  * the sustainable monthly withdrawal at 90% success, solved by bisection.
+  * the sustainable monthly withdrawal at 90% success. Before depletion, wealth is affine in
+    the withdrawal (A_m − w·B_m), so each path's critical withdrawal is min A_m/B_m, and the
+    90% level is the 10th percentile across paths. That is exact, with no root search.
 
 ### 3.5 Options lab
 
