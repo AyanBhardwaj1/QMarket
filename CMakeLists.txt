@@ -45,6 +45,17 @@ target_include_directories(qmarket PUBLIC
 target_link_libraries(qmarket PUBLIC qm_options Threads::Threads)
 
 # ---------------------------------------------------------------------------
+# Embedded web UI: every file under web/ is compiled into qm_web_assets,
+# which defines qm::net::embedded_web_assets(). Only qmarket_desk links it;
+# the library and the tests never depend on a built UI.
+# ---------------------------------------------------------------------------
+include(cmake/embed_assets.cmake)
+qm_add_web_assets(qm_web_assets
+  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/web
+  OUTPUT ${CMAKE_BINARY_DIR}/generated/qm_web_assets.cpp
+  LINK qmarket)
+
+# ---------------------------------------------------------------------------
 # Tests: a single self-registering runner built from tests/*.cpp
 # ---------------------------------------------------------------------------
 if(QM_BUILD_TESTS)
@@ -64,6 +75,9 @@ function(qm_add_executables dir)
     get_filename_component(_name ${_src} NAME_WE)
     add_executable(${_name} ${_src})
     target_link_libraries(${_name} PRIVATE qmarket)
+    if(_name STREQUAL "qmarket_desk")
+      target_link_libraries(${_name} PRIVATE qm_web_assets)
+    endif()
   endforeach()
 endfunction()
 
