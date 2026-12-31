@@ -167,7 +167,7 @@ kbd {
   .brand-top { display: inline-flex; min-width: 0; }
   .topbar { padding: 0 16px; gap: 8px; }
   .page { padding: 20px 16px 56px; }
-  .workspace label { display: none; }
+  .workspace label { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }
   .workspace .ws-value { display: none; }
   .workspace select { max-width: 170px; }
 }

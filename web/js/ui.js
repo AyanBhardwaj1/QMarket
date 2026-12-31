@@ -369,6 +369,42 @@ export function chips({ label, items, selected = [], onChange, hideLabel }) {
  * columns: [{ key, label, num: bool, format(v,row), render(row) -> Node|string, cls, title, sub(row) }]
  * opts: { rows, caption, rowKey, onRowClick, selectedKey, highlight(row), compact, empty, rowLabel(row) }
  */
+/* A scroll container is a keyboard stop, and a named region, only while its content
+   overflows it: tables that fit add no tab stops, and ones that scroll on a narrow
+   screen can be scrolled with the arrow keys. */
+const scrollWatch = typeof ResizeObserver === 'function' ? new ResizeObserver((entries) => {
+  for (const { target: el } of entries) {
+    if (!el.isConnected) { scrollWatch.unobserve(el); continue; }
+    const over = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+    if (el.dataset.alwaysFocus) continue;
+    if (over && !el.hasAttribute('tabindex')) {
+      el.tabIndex = 0;
+      el.setAttribute('role', 'region');
+      el.setAttribute('aria-label', regionName(el));
+    } else if (!over && el.hasAttribute('tabindex')) {
+      el.removeAttribute('tabindex');
+      el.removeAttribute('role');
+      el.removeAttribute('aria-label');
+    }
+  }
+}) : null;
+// Landmark names must be unique: the caption, else the card's title, numbered if taken.
+function regionName(el) {
+  const cap = el.querySelector('caption');
+  const card = el.closest('.card, section');
+  const title = card && card.querySelector('.card-title, h2, h3');
+  const base = (cap && cap.textContent.trim()) || (title && title.textContent.trim() ? `${title.textContent.trim()} table` : 'Table');
+  const taken = new Set([...document.querySelectorAll('[role=region][aria-label]')].filter((x) => x !== el).map((x) => x.getAttribute('aria-label')));
+  let name = base;
+  for (let k = 2; taken.has(name); k++) name = `${base} ${k}`;
+  return name;
+}
+/** Watch a scroll container so it is focusable exactly while it overflows. */
+export function scrollable(el) {
+  if (scrollWatch) { scrollWatch.observe(el); const t = el.firstElementChild; if (t) scrollWatch.observe(t); }
+  return el;
+}
+
 export function table(columns, rows, opts = {}) {
   const thead = h('thead', null, h('tr', null, columns.map((c) =>
     h('th', { class: c.num ? 'num' : null, scope: 'col', title: c.title || null, text: c.label }))));
@@ -401,7 +437,9 @@ export function table(columns, rows, opts = {}) {
   }
   const t = h('table', { class: ['table', opts.compact && 'table-compact', opts.cls] },
     opts.caption ? h('caption', { text: opts.caption }) : null, thead, tbody);
-  return h('div', { class: 'table-wrap', tabIndex: opts.scrollFocus ? 0 : null }, t);
+  const wrap = h('div', { class: 'table-wrap', tabIndex: opts.scrollFocus ? 0 : null }, t);
+  if (opts.scrollFocus) wrap.dataset.alwaysFocus = '1';
+  return scrollable(wrap);
 }
 
 /* ---------------- States ---------------- */
