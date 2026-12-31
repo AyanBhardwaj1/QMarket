@@ -26,7 +26,7 @@
 //
 // Why a forecast and not the mid: informed traders arbitrage a hidden
 // fundamental, so a maker quoting symmetrically around the mid is adversely
-// selected and loses steadily (README section 2.1). Leaning on the forecast
+// selected and loses steadily (README section 3.1). Leaning on the forecast
 // does not remove adverse selection, it reduces it below what the spread and
 // the maker rebate pay: on normal, 5-second markouts are -0.45 +- 0.04 ticks
 // per lot against 0.73 ticks of spread capture plus the 0.2-tick rebate
@@ -43,7 +43,7 @@
 //   normal    +116 +- 25    20/24     ~158   -0.37 / -0.45 / -0.50
 //   calm      +205 +- 32    24/24      ~87   -0.06 / +0.08 / +0.48
 //   volatile  +292 +- 26    24/24     ~339   -1.00 / -1.22 / -1.20
-//   news       +76 +- 29    16/24     ~163   -0.53 / -0.74 / -0.73
+//   news       +75 +- 29    16/24     ~163   -0.53 / -0.74 / -0.73
 // and +1,457 +- 210 per hour on normal (6 one-hour sessions, all positive).
 
 #include <cstdint>

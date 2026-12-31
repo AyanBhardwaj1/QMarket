@@ -128,7 +128,7 @@ export async function mount(page, ctx) {
       { key: 'kupiec', label: 'Count test p', num: true, title: 'Kupiec: are there as many misses as the confidence level implies?', render: (v) => F.pval(v.backtest && v.backtest.kupiec_p) },
       { key: 'chr', label: 'Clustering p', num: true, title: 'Christoffersen: do misses bunch together?', render: (v) => F.pval(v.backtest && v.backtest.christoffersen_p) },
       { key: 'pass', label: 'Backtest', render: (v) => (!v.backtest ? status('neutral', 'Not enough history') : v.backtest.pass ? status('good', 'Pass') : status('bad', 'Rejected')), sub: (v) => (v.backtest && typeof v.backtest.cc_p === 'number' ? `combined p ${F.pval(v.backtest.cc_p)}` : '') },
-    ], vars, { highlight: (v) => v.model === r.recommended_model, caption: `Backtest: a rolling 500-day window, re-estimated daily and checked against the next day.${hz > 1 ? ' Backtests are run at one day.' : ''}` });
+    ], vars, { highlight: (v) => v.model === r.recommended_model, caption: `Backtest: each day is forecast from the 500 days before it and checked against what happened.${hz > 1 ? ' Backtests are run at one day.' : ''}` });
 
     el.appendChild(h('div', { class: 'section' }, sectionHead('Loss estimates', 'Value at risk (VaR) is a loss threshold; expected shortfall (ES) is the average loss beyond it. Five models are compared, and each is tested on the past.'),
       h('div', { class: 'stack' },
