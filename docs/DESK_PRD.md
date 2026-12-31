@@ -323,7 +323,76 @@ symbol (Hamilton 1989), with K = 1, 2 or 3 states chosen by BIC.
 * Filtered probabilities at t do not change when data after t changes.
 * On the demo portfolio, the turbulent state covers the simulated crash.
 
-### 6.3 Install and launch
+### 6.3 Ledger, performance and rebalancing
+
+**Jobs.**
+* "I bought and sold over the years and added money every month. What did *I* earn, as
+  opposed to what the funds earned?"
+* "What did I pay, what is it worth, and what would selling cost me in gains?"
+* "Which trades bring me back to my target mix at the least cost?"
+
+**Ledger.** A portfolio can keep a transaction ledger. Transactions, each with a date on the
+dataset's calendar:
+* buy and sell (symbol, shares, price; the price defaults to that day's close; an optional
+  fee);
+* deposit and withdrawal (cash);
+* dividend (symbol, cash amount);
+* fee (cash).
+
+When a portfolio has transactions, its holdings and cash are those left after replaying them;
+hand-entered holdings are refused, with 409. A sell of more shares than are held is refused,
+with 422. "Start a ledger from current holdings" writes one opening deposit and a buy per
+holding at a chosen date.
+
+**Performance** over the days from the first transaction to the dataset's last date:
+* daily market value, invested capital and cash;
+* time-weighted return, chain-linked daily, with flows at the start of the day;
+* money-weighted return: the XIRR of the dated flows plus the ending value, solved by a
+  bracketed root search, and reported as undefined when no root exists;
+* Modified Dietz return by month and by year (Dietz 1968), in a calendar table;
+* growth split into contributions and investment gain;
+* drawdowns and annualised volatility;
+* a benchmark: one symbol, or the equal-weight universe, bought with the same dated cash
+  flows, so that the comparison is like for like.
+
+**Tax lots.**
+* Lots are opened by buys and consumed by sells under a chosen method: first in first out,
+  last in first out, highest cost first, or average cost.
+* Each sell gives a realised gain, split short-term or long-term at one year.
+* The current lots give unrealised gains.
+* The method changes realised gains, never the holdings.
+
+**Rebalancing.**
+* Inputs: target weights (entered, or taken from an optimiser result), a tolerance band, a
+  minimum trade size, a cash buffer, and whole or fractional shares.
+* Output: the trades that bring the portfolio inside the bands. Whole-share rounding must keep
+  cash non-negative.
+* With lot-aware selling, each sell takes the lots that realise the least gain (highest cost
+  first) and reports the estimated realised gain.
+* Also reported: weights before and after, turnover, estimated cost and the distance to
+  target.
+
+**Interface.** A "Performance" page with:
+* the value and invested-capital chart, and the benchmark;
+* return tiles that explain the difference between time-weighted and money-weighted returns
+  in plain words;
+* the calendar of monthly returns and the lots table.
+
+Plus a ledger editor (add, delete, import CSV, start from holdings) and a "Rebalance" panel
+with the trade list.
+
+**Acceptance.**
+* With one deposit and no trades, time-weighted and money-weighted returns equal the asset's
+  return.
+* XIRR matches a hand-checked cash-flow example.
+* Time-weighted return is invariant to the size and timing of flows when prices move
+  uniformly.
+* First in, first out and highest cost first give the hand-computed gains on a three-lot
+  example.
+* Replaying the ledger reproduces the holdings.
+* Rebalanced weights land inside the bands, and whole-share rounding never overdraws cash.
+
+### 6.4 Install and launch
 
 * `cmake --install` installs:
   * the executable;
