@@ -1,0 +1,360 @@
+# QMarket Desk: HTTP and WebSocket API
+
+The interface of QMarket Desk is built only on this API, and scripts and notebooks can use it in
+the same way.
+
+## Conventions
+
+* **Base URL.** `http://127.0.0.1:8740` by default; set with `--port`.
+* **Encoding.** Requests and responses are UTF-8 JSON. Send `Content-Type: application/json`
+  on POST and PUT.
+* **Field names.** `snake_case`.
+* **Dates.** `"YYYY-MM-DD"` strings.
+* **Returns and rates.** Decimal fractions: `0.05` means 5%.
+* **Money.** In the dataset's currency, unlabelled.
+* **Errors.** Any non-2xx response has the body
+  `{"error": {"code": "<id>", "message": "<human readable>"}}`, where code is one of
+  `bad_request`, `not_found`, `conflict`, `unprocessable`, `forbidden`, `payload_too_large`,
+  `method_not_allowed` and `internal`. Validation messages name the offending field.
+* **Series.** Charted time series are `{"dates": [...], "values": [...]}`, downsampled to at
+  most 1,000 points where the response says so, always keeping the first and last point.
+* **Weights.** An object `{symbol: weight}`. On input, weights are normalised to sum to 1
+  over risky assets; `cash_weight` is separate.
+* **Selecting a portfolio** (in every analytics request), one of:
+  * `"portfolio": "<id>"` for a saved portfolio;
+  * `"dataset": "<id>", "holdings": [{"symbol": "X", "shares": 10}, ...], "cash": 0`, where
+    value is shares × the last price;
+  * `"dataset": "<id>", "weights": {"X": 0.6, "Y": 0.4}`, which is value-free: currency
+    fields are then null.
+
+## Meta
+
+### `GET /api/health`
+`{"ok": true, "version": "0.1.0", "uptime_s": 12.3, "data_dir": "/home/u/.qmarket"}`
+
+## Datasets
+
+### `GET /api/datasets`
+```json
+{"datasets": [{"id": "demo", "name": "Demo universe (synthetic)", "source": "demo",
+  "symbols": ["TECH-1", "..."], "start": "2016-01-04", "end": "2025-12-31", "n_obs": 2520,
+  "synthetic": true}]}
+```
+
+### `GET /api/datasets/:id`
+```json
+{"id": "demo", "name": "...", "source": "demo|import", "synthetic": true,
+ "assets": [{"symbol": "TECH-1", "name": "Tech 1", "asset_class": "equity", "sector": "Technology"}],
+ "dates": ["2016-01-04", "..."], "prices": {"TECH-1": [100.0, "..."]}}
+```
+`asset_class` is one of `equity`, `bond`, `commodity`, `real_estate`, `cash` and `other`.
+Imported assets get `other` unless the request names a class.
+
+### `POST /api/datasets/import`
+Request: `{"name": "My ETFs", "csv": "<file text>", "symbol": "SPY"}`. `symbol` is used
+only for single-asset OHLCV files and defaults to the name. Optional `"asset_classes": {"SPY": "equity"}`.
+
+Layouts are detected from the header row, case-insensitively:
+
+| Layout | Header row |
+|---|---|
+| Wide | `date` followed by one column per symbol |
+| Long | `date`, `symbol` or `ticker`, and `close` or `adj close` (`price` also accepted) |
+| OHLCV | `date`, `open`, `high`, `low`, `close`, optional `adj close` and `volume`; `adj close` is preferred over `close` |
+
+Separators can be commas, semicolons or tabs; quoted fields and a UTF-8 byte-order mark are
+handled. Dates may be `YYYY-MM-DD`, `YYYY/MM/DD`, `MM/DD/YYYY` or `DD.MM.YYYY`; the format is
+detected per file.
+
+Rows with a missing or non-positive price are dropped. Across symbols, dates are inner-joined.
+At least 60 aligned observations are required (422 otherwise).
+
+Response (201):
+`{"dataset": {summary as in the list}, "report": {"rows_read", "rows_used", "dropped": [{"row", "reason"}] (first 20), "warnings": ["TECH: 3 daily moves above 25%", ...]}}`
+
+### `DELETE /api/datasets/:id`
+Returns 204. The demo dataset cannot be deleted (409).
+
+## Portfolios
+
+### `GET /api/portfolios`
+`{"portfolios": [{"id", "name", "dataset", "holdings": [{"symbol", "shares"}], "cash", "value", "as_of", "updated_at"}]}`
+
+### `POST /api/portfolios`
+Request `{"name", "dataset", "holdings", "cash"}`; response 201 with the stored portfolio
+(`id` assigned). Unknown symbols and negative share counts are a 422.
+
+### `GET|PUT|DELETE /api/portfolios/:id`
+PUT takes the same body as POST.
+
+A portfolio named "Demo balanced portfolio" over the demo dataset is created when the
+workspace is first opened.
+
+## Portfolio risk
+
+### `POST /api/risk`
+Request:
+```json
+{"portfolio": "<id>" /* or dataset + holdings|weights */, "lookback_days": 756,
+ "confidence": 0.99, "horizon_days": 1, "cov_method": "ledoit_wolf",
+ "scenarios": [{"name": "Tech sell-off", "shocks": {"TECH-1": -0.3, "TECH-2": -0.3}}]}
+```
+* `lookback_days`: 0 means the full history.
+* `cov_method`: one of `sample`, `ledoit_wolf`, `ledoit_wolf_cc` and `denoised`.
+* `horizon_days`: VaR is scaled by √h for h > 1, and the response says so.
+
+Response:
+```json
+{"as_of": "2025-12-31", "value": 125000.0, "weights": {"TECH-1": 0.2}, "cash_weight": 0.05,
+ "stats": {"ann_return", "ann_vol", "sharpe", "sortino", "max_drawdown", "calmar", "cagr",
+           "psr", "skew", "excess_kurtosis", "n_days", "best_day", "worst_day"},
+ "var": [{"model": "historical|gaussian|cornish_fisher|fhs_garch|fhs_gjr", "label": "Filtered HS (GARCH)",
+          "var": 0.021, "es": 0.029, "var_value": 2625.0, "es_value": 3625.0,
+          "backtest": {"days", "exceptions", "expected", "rate", "kupiec_p", "christoffersen_p", "cc_p", "pass": true}}],
+ "recommended_model": "fhs_gjr",
+ "risk_contributions": [{"symbol", "weight", "vol", "contribution", "pct"}],
+ "correlation": {"symbols": [], "matrix": [[]], "method": "ledoit_wolf", "shrinkage": 0.21},
+ "equity": {"dates": [], "values": []},
+ "drawdown": {"dates": [], "values": []},
+ "rolling_vol": {"dates": [], "values": []},
+ "stress": {"worst_days": [{"date", "return", "value"}],
+            "worst_windows": [{"start", "end", "return", "value"}],
+            "scenarios": [{"name", "return", "value", "by_symbol": {"TECH-1": -0.06}}]},
+ "notes": ["..."]}
+```
+* `var` and `es` are positive loss fractions; `*_value` is null when the request has no value.
+* `rolling_vol` is a 63-day annualised volatility.
+* Worst windows are 21-day, non-overlapping, and the top 5 are returned.
+* The backtest is a rolling 500-day window over the lookback, skipped (null) when the data is
+  too short.
+* The recommended model is the passing model (`cc_p` > 0.05) with the smallest average VaR;
+  if none passes, the one with the highest `cc_p`.
+
+## Optimiser
+
+### `POST /api/optimize`
+Request:
+```json
+{"dataset": "demo", "symbols": ["..."], "lookback_days": 504, "cov_method": "ledoit_wolf",
+ "methods": ["equal", "inverse_vol", "min_variance", "min_variance_long_only", "risk_parity",
+             "hrp", "max_diversification"],
+ "max_weight": 1.0, "rebalance_days": 21, "cost_bps": 5,
+ "current": {"portfolio": "<id>"} /* or {"holdings": [...], "cash": 0} */, "value": 100000}
+```
+* `symbols` is optional and defaults to the whole dataset.
+* `max_weight` applies to the long-only methods (`min_variance_long_only`, `risk_parity`,
+  `hrp`, `max_diversification`): weights are capped and the excess is redistributed.
+* `value` is used for trades when `current` has none.
+
+Response:
+```json
+{"as_of", "symbols": [],
+ "methods": [{"method": "hrp", "label": "Hierarchical risk parity",
+   "weights": {"X": 0.1}, "ex_ante_vol": 0.11, "risk_pct": {"X": 0.08},
+   "effective_n": 7.2, "diversification_ratio": 1.4, "max_weight": 0.2,
+   "backtest": {"ann_return", "ann_vol", "sharpe", "max_drawdown", "turnover", "psr",
+                "equity": {"dates", "values"}},
+   "trades": [{"symbol", "shares", "notional", "from_weight", "to_weight"}], "est_cost": 12.5}],
+ "notes": []}
+```
+* `effective_n` is 1/Σw².
+* The backtest is walk-forward: at each rebalance date it estimates on the trailing
+  `lookback_days` and holds `rebalance_days`. `turnover` is annualised one-way and costs are
+  deducted.
+* `trades` is empty when there is no current portfolio or value.
+
+## Goal planner
+
+### `POST /api/plan`
+Request:
+```json
+{"initial": 50000, "monthly_contribution": 1000, "contribution_growth": 0.02, "years": 30,
+ "withdrawal": {"start_year": 25, "monthly": 3000, "inflation_adjusted": true},
+ "inflation": 0.025, "fee_bps": 50, "target": 1000000, "paths": 5000, "seed": 7,
+ "model": {"type": "bootstrap", "portfolio": "<id>", "block_months": 6}}
+```
+* `withdrawal` is optional.
+* `model` is either `{"type": "bootstrap", ...}`, with `portfolio`, or `dataset` + `weights`
+  (or `holdings`), or `{"type": "parametric", "annual_return": 0.07, "annual_vol": 0.15, "dof": 5}`.
+* Limits: `years` ≤ 60 and `paths` ≤ 50,000.
+
+Bootstrap samples monthly returns (compounded from daily) with the stationary bootstrap.
+Parametric draws Student-t monthly log returns scaled to the requested mean and volatility.
+Fees accrue monthly; contributions come at the start of each month and withdrawals at the
+end. Wealth is floored at 0, and a path is then marked depleted.
+
+Response:
+```json
+{"months": [0, 1, ...], "nominal": {"p5": [], "p25": [], "p50": [], "p75": [], "p95": []},
+ "real": {"p5": [], "p25": [], "p50": [], "p75": [], "p95": []},
+ "target_probability": 0.62, "depletion_probability": 0.03,
+ "median_final": 1.2e6, "median_final_real": 6.1e5, "mean_final": 1.4e6,
+ "final_histogram": {"edges": [], "counts": []},
+ "fee_drag": {"median_final_without_fees": 1.35e6, "cost": 1.5e5},
+ "sustainable_withdrawal": {"monthly": 3400, "success": 0.9} /* null without a withdrawal phase */,
+ "total_contributed": 4.9e5, "model": {"type": "bootstrap", "annual_return": 0.071, "annual_vol": 0.12},
+ "notes": []}
+```
+Percentile series are monthly when `years` ≤ 30 and yearly otherwise; `months` gives the
+index.
+
+## Options
+
+Common inputs:
+* `spot`, `strike`;
+* `days` (calendar days to expiry; T = days/365);
+* `rate` and `dividend` (continuous, annual);
+* `vol` (annual);
+* `type`: `call` or `put`.
+
+### `POST /api/options/price`
+Request: `{"type", "style": "european|american", "model": "black_scholes|heston", "spot", "strike", "days", "rate", "dividend", "vol", "heston": {"v0", "kappa", "theta", "sigma", "rho"}}`.
+Heston applies to European style only; American uses a 1,001-step Leisen–Reimer tree under
+Black–Scholes dynamics.
+
+Response:
+```json
+{"price": 4.23, "intrinsic": 1.0, "time_value": 3.23, "early_exercise_premium": null,
+ "greeks": {"delta", "gamma", "vega", "theta", "rho", "vanna", "volga"},
+ "prob_itm": 0.48, "breakeven": 104.23, "implied_vol": 0.2, "model": "black_scholes"}
+```
+* `vega` is per 1 vol point (0.01).
+* `theta` is per calendar day.
+* `rho` is per 1% rate move.
+* For Heston, the Greeks are bump-and-reprice and `implied_vol` is the Black–Scholes
+  volatility of the Heston price.
+
+### `POST /api/options/implied_vol`
+Request: `{"type", "price", "spot", "strike", "days", "rate", "dividend"}`. Response:
+`{"implied_vol": 0.231}`; a price outside the no-arbitrage bounds is a 422.
+
+### `POST /api/options/strategy`
+Request:
+```json
+{"spot": 100, "rate": 0.04, "dividend": 0.0, "vol": 0.25, "multiplier": 100,
+ "legs": [{"instrument": "call|put|stock", "side": "long|short", "quantity": 1,
+           "strike": 105, "days": 30, "premium": null, "vol": null}],
+ "eval_days": 0, "prob_model": "lognormal|student_t", "dof": 4, "price_range": [70, 130]}
+```
+* `premium` is per unit; when null, the leg is priced with Black–Scholes at the leg's `vol`
+  or the global one.
+* The payoff is evaluated at the horizon H = `eval_days`, or at the earliest option expiry
+  when that is 0. Legs that expire later are revalued with Black–Scholes at H.
+
+Response:
+```json
+{"net_premium": -250.0, "legs": [{"index", "price", "cost", "greeks": {}}],
+ "grid": {"prices": [], "expiry_pnl": [], "horizon_pnl": [], "today_pnl": []},
+ "horizon_days": 30, "breakevens": [103.1],
+ "max_profit": 500.0, "max_loss": -250.0, "profit_unbounded": false, "loss_unbounded": false,
+ "greeks": {"delta", "gamma", "vega", "theta"}, "prob_profit": 0.41, "expected_pnl": 12.0}
+```
+* `net_premium` is negative when the position costs money; currency values include the
+  multiplier.
+* The probability uses 200,000 simulated terminal prices at H under the chosen model, with
+  risk-neutral drift.
+
+### `POST /api/options/smile`
+Request: `{"spot", "days", "rate", "dividend", "quotes": [{"strike": 90, "iv": 0.28}, {"strike": 100, "price": 3.1, "type": "call"}]}`.
+At least 5 quotes are required.
+
+Response:
+```json
+{"forward": 100.3, "svi": {"a", "b", "rho", "m", "sigma"}, "rmse_vol": 0.002,
+ "points": [{"strike", "iv", "fitted_iv"}], "curve": [{"strike", "iv"}],
+ "density": [{"strike", "pdf"}], "butterfly": {"arbitrage_free": true, "min_g": 0.12, "at_strike": 130.0},
+ "atm_vol": 0.22, "skew_25d": -0.04}
+```
+
+## Pairs
+
+### `POST /api/pairs/scan`
+Request: `{"dataset", "symbols": [...], "lookback_days": 756, "max_results": 20}`.
+
+Response:
+`{"tested": 66, "bonferroni_p": 0.00076, "pairs": [{"a", "b", "correlation", "eg_stat", "pvalue", "hedge_ratio", "half_life", "hurst", "significant_bonferroni"}], "expected_false_positives": 3.3, "notes": []}`
+
+Pairs are sorted by p-value; `hedge_ratio` is from the OLS of log(a) on log(b).
+
+### `POST /api/pairs/backtest`
+Request: `{"dataset", "a", "b", "entry_z": 2.0, "exit_z": 0.5, "stop_z": 4.0, "cost_bps": 2, "calibration_days": 500, "n_trials": 66}`.
+
+Response:
+```json
+{"stats": {"sharpe", "sortino", "cagr", "ann_vol", "max_drawdown", "trades", "psr", "dsr", "sharpe_ci": [0.3, 1.9]},
+ "equity": {"dates", "values"}, "spread_z": {"dates", "values"}, "hedge_ratio": {"dates", "values"},
+ "position": {"dates", "values"}, "phi": 0.94, "half_life": 11.2, "notes": []}
+```
+
+## Execution
+
+### `POST /api/execution/plan`
+Request: `{"side": "sell|buy", "shares": 200000, "price": 50.0, "adv": 2000000, "daily_vol": 0.02, "spread_bps": 5, "days": 2, "periods": 20, "risk_aversion": 1e-6, "eta": null, "gamma": null}`.
+If `eta` and `gamma` are null, they are calibrated with the Almgren–Chriss (2000) rules:
+
+* ε is half the spread in currency;
+* γ = spread / (0.1 · ADV);
+* η = spread / (0.01 · ADV);
+* σ = price × daily_vol.
+
+Response:
+```json
+{"params": {"eta", "gamma", "epsilon", "sigma", "kappa"},
+ "schedule": {"t": [], "holdings": [], "trades": []},
+ "expected_cost": 15000, "cost_sd": 9000, "cost_bps": 15.0,
+ "twap": {"expected_cost", "cost_sd", "cost_bps"},
+ "frontier": [{"risk_aversion", "expected_cost", "cost_sd"}],
+ "max_participation": 0.08, "half_life_periods": 4.1, "notes": []}
+```
+
+## Arena (live simulated market)
+
+### `POST /api/arena/sessions`
+Request: `{"scenario": "calm|normal|volatile|news", "seed": 123, "duration_s": 300, "speed": 1.0, "bot": true, "player": "anon"}`.
+`seed` is optional and random when absent; `duration_s` is in simulated seconds, from 60 to
+3,600.
+
+Response (201):
+`{"id": "a1b2c3", "ws": "/ws/arena/a1b2c3", "config": {"scenario", "seed", "duration_s", "tick_size": 0.01, "lot_shares": 100, "maker_rebate_ticks": 0.2, "taker_fee_ticks": 0.3, "limits": {"max_position": 100, "max_order_qty": 50, "max_open_orders": 20}}}`
+
+### `GET /api/arena/sessions/:id`
+`{"id", "state": "waiting|running|paused|ended", "t", "report": null | {...}}`
+
+### `DELETE /api/arena/sessions/:id`
+Ends the session and returns 204.
+
+### `GET /api/arena/leaderboard`
+`{"entries": [{"player", "scenario", "pnl", "fills", "markout_5s", "ended_at", "seed"}]}`, the
+top 50 by P&L.
+
+### WebSocket `/ws/arena/:id`
+Text frames carrying one JSON object each. Prices are integer ticks: display price =
+ticks × `tick_size`. Quantities are lots. Times are simulated seconds since the session
+started.
+
+Server to client:
+* `{"type": "hello", "session", "config": {...as above}, "state"}`, on connect.
+* `{"type": "tick", "seq", "t", "state", "speed", "remaining",
+   "book": {"bids": [[price, qty], ...], "asks": [[price, qty], ...]}` (up to 10 levels per
+   side), `"mid", "last_trades": [[t, side, price, qty], ...]` (since the previous tick; side
+   +1 means a buyer was the aggressor, −1 a seller), `"you": {"position", "cash", "pnl", "fees",
+   "volume", "orders": [{"id", "client_id", "side", "price", "qty", "filled"}]},
+   "bot": {"position", "pnl", "bid", "ask"} | null}`, at about 10 Hz wall clock. P&L is
+   marked to the mid in currency (lot shares × tick size × ticks) and includes fees and
+   rebates.
+* `{"type": "ack", "client_id", "order_id", "status": "resting|filled|partial|cancelled", "filled"}`
+* `{"type": "fill", "order_id", "client_id", "side": "buy|sell", "price", "qty", "liquidity": "maker|taker", "t"}`
+* `{"type": "cancelled", "order_id", "qty"}`
+* `{"type": "reject", "client_id", "reason": "position_limit|order_size|open_orders|bad_price|post_only_would_cross|unknown_order|session_ended"}`
+* `{"type": "end", "report": {"pnl", "fills", "volume", "maker_share", "edge_ticks", "markouts": {"1": x, "5": x, "30": x}, "max_abs_position", "max_drawdown", "bot": {"pnl", "fills"} | null, "fair_value": {"t": [], "value": []}, "mid": {"t": [], "value": []}, "fills_list": [{"t", "side", "price", "qty", "liquidity"}], "insights": ["..."]}}`
+
+  Markouts are average signed mid moves in ticks per lot, positive in the player's favour.
+
+Client to server:
+* `{"type": "order", "client_id": "c1", "side": "buy|sell", "kind": "limit|market|ioc|post_only", "price": 10012, "qty": 5}`;
+  `price` is ignored for `market`.
+* `{"type": "cancel", "order_id": 42}`, `{"type": "cancel_all"}`, `{"type": "flatten"}`
+* `{"type": "control", "action": "pause|resume|speed|end", "value": 4}`; speed is from 0.25 to 20.
+
+Orders reach the book after a simulated latency of 50 ms. The session ends when the clock
+reaches `duration_s` or on `end`.
