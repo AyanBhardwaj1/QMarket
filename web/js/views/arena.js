@@ -137,7 +137,7 @@ function lobby(page, ctx) {
       { key: 'fills', label: 'Fills', num: true, format: F.int },
       { key: 'markout_5s', label: '5 s markout', num: true, format: (v) => `${F.signedNum(v, 2)} ticks`, title: 'Average move in your favour 5 seconds after each fill' },
       { key: 'ended_at', label: 'Played', format: (v) => (v ? F.dateTime(v) : F.NA) },
-      { key: 'seed', label: 'Seed', render: (x) => (x.seed === null || x.seed === undefined ? F.NA : button(`Play seed ${x.seed}`, { cls: 'btn-compact', attrs: { 'aria-label': `Play ${SCEN_NAME[x.scenario] || x.scenario} with seed ${x.seed}` }, onClick: () => {
+      { key: 'seed', label: 'Seed', render: (x) => (x.seed === null || x.seed === undefined ? F.NA : button(`Play seed ${x.seed}`, { cls: 'btn-compact', attrs: { 'aria-label': `Play seed ${x.seed}, ${SCEN_NAME[x.scenario] || x.scenario} market` }, onClick: () => {
         const radio = form.querySelector(`input[name=scenario][value="${x.scenario}"]`);
         if (radio) radio.checked = true;
         seedF.set(x.seed);

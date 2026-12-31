@@ -132,7 +132,7 @@ export async function mount(page, ctx) {
       const maxW = Math.max(0.05, ...ms.flatMap((m) => Object.values(m.weights).map(Math.abs)), ...Object.values(curW).map(Math.abs));
       replace(multHost, h('div', { class: 'multiples' }, ms.map((m) => {
         const box = h('button', { type: 'button', class: ['multiple', m.method === selected && 'selected'], style: { textAlign: 'left', cursor: 'pointer', font: 'inherit', color: 'inherit' }, 'aria-pressed': String(m.method === selected) },
-          h('h4', null, h('span', { text: m.label || LABEL[m.method] }), h('span', { class: 'fine', title: 'Effective number of positions, 1 / sum of squared weights', text: `eff. N ${F.num(m.effective_n, 1)}` })),
+          h('span', { class: 'multiple-head' }, h('span', { text: m.label || LABEL[m.method] }), h('span', { class: 'fine', title: 'Effective number of positions, 1 / sum of squared weights', text: `eff. N ${F.num(m.effective_n, 1)}` })),
           syms.map((s) => {
             const w = m.weights[s] || 0;
             const cw = curW[s];

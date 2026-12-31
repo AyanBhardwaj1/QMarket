@@ -131,7 +131,7 @@ function render(r, el, q) {
   el.appendChild(h('div', { class: 'stack' },
     card({
       title: 'Slices', sub: `${F.plural(slices.length, 'slice')} of ${F.numFlex((T || q.days) / Math.max(1, slices.length), 3)} days each.`,
-      body: [h('div', { class: 'scroll-y' }, table([
+      body: [h('div', { class: 'scroll-y', tabindex: '0', role: 'region', 'aria-label': 'Slices table' }, table([
         { key: 'i', label: 'Slice', num: true, format: (v) => F.int(v + 1) },
         { key: 'day', label: 'Ends day', num: true, format: (v) => F.numFlex(v, 2) },
         { key: 'shares', label: verb === 'sell' ? 'Sell' : 'Buy', num: true, format: (v) => F.int(v) },
