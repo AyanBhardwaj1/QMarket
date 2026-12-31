@@ -50,12 +50,17 @@ bool safe_id(std::string_view id) noexcept {
 }
 
 Json config_of(const ArenaConfig& c) {
-  return Json::object({{"scenario", scenario_name(c.scenario)},
-                       {"seed", static_cast<double>(c.seed)},
-                       {"duration_s", c.duration_s},
-                       {"speed", c.speed},
-                       {"bot", c.bot},
-                       {"player", c.player}});
+  Json j = Json::object({{"scenario", scenario_name(c.scenario)},
+                         {"seed", static_cast<double>(c.seed)},
+                         {"duration_s", c.duration_s},
+                         {"speed", c.speed},
+                         {"bot", c.bot},
+                         {"player", c.player}});
+  if (!c.forked_from.empty()) {
+    j["forked_from"] = c.forked_from;
+    j["forked_at"] = c.forked_at;
+  }
+  return j;
 }
 
 // A message is replayed unless it is a control that moves no simulated time.
@@ -89,6 +94,8 @@ Json ArenaRecord::summary_json() const {
   j["seed"] = static_cast<double>(config.seed);
   j["duration_s"] = config.duration_s;
   j["bot"] = config.bot;
+  j["forked_from"] = config.forked_from.empty() ? Json() : Json(config.forked_from);
+  j["forked_at"] = config.forked_from.empty() ? Json() : Json(config.forked_at);
   j["end_t"] = end_t;
   j["reason"] = end_reason_name(reason);
   j["ranked"] = ranked();
@@ -146,6 +153,13 @@ ArenaRecord ArenaRecord::from_json(const Json& j) {
   r.config.speed = c.number_or("speed", 1.0);
   r.config.bot = c["bot"].as_bool();
   r.config.player = c.string_or("player", "anon");
+  if (const Json* f = c.find("forked_from"); f && f->is_string()) {
+    r.config.forked_from = f->as_string();
+    if (!safe_id(r.config.forked_from)) throw std::invalid_argument("bad fork origin");
+    r.config.forked_at = c["forked_at"].as_number();
+    if (!(r.config.forked_at >= 0 && r.config.forked_at <= r.config.duration_s))
+      throw std::invalid_argument("bad fork time");
+  }
   const Json& end = j["end"];
   r.end_t = end["t"].as_number();
   if (!(r.end_t >= 0 && r.end_t <= r.config.duration_s)) throw std::invalid_argument("bad end time");
@@ -186,6 +200,8 @@ ArenaRecord make_arena_record(std::string id, const ArenaEngine& e, std::string 
   r.config.speed = c.speed;
   r.config.bot = c.bot;
   r.config.player = c.player;
+  r.config.forked_from = c.forked_from;
+  r.config.forked_at = c.forked_at;
   const ArenaResult res = e.result();
   r.end_t = res.t;
   r.reason = res.reason;
@@ -203,10 +219,49 @@ ArenaRecord make_arena_record(std::string id, const ArenaEngine& e, std::string 
 }
 
 // ------------------------------------------------------------------ replay
-Json replay_arena_record(const ArenaRecord& rec) {
+namespace {
+void require_complete(const ArenaRecord& rec) {
   if (!rec.journal_complete)
     throw net::ApiError::conflict("this session sent more than " + std::to_string(ArenaEngine::kMaxJournal) +
                                   " messages and was not recorded in full, so it cannot be replayed");
+}
+}  // namespace
+
+ArenaConfig fork_config(const ArenaRecord& rec, double t) {
+  require_complete(rec);
+  if (!(t >= 0 && t < rec.end_t))
+    throw net::ApiError::unprocessable("field 'from.t' must be at least 0 and before the session ended (" +
+                                       net::Json(rec.end_t).dump() + " s)");
+  if (!(t <= rec.config.duration_s - 1.0))
+    throw net::ApiError::unprocessable("field 'from.t' must leave at least one second to play");
+  ArenaConfig c = rec.config;
+  c.forked_from = rec.id;
+  c.forked_at = t;
+  return c;
+}
+
+std::size_t fork_arena_record(const ArenaRecord& rec, ArenaEngine& e) {
+  const double t = e.config().forked_at;
+  ArenaEngine::Outbox out;
+  e.start();
+  std::size_t applied = 0;
+  for (const auto& entry : rec.journal) {
+    if (entry.t > t) break;
+    e.advance_to(entry.t, out);
+    if (e.state() == ArenaState::Ended) break;
+    out.clear();
+    if (!replayed(entry.text)) continue;
+    e.handle(entry.text, out);
+    ++applied;
+    out.clear();
+  }
+  e.advance_to(t, out);
+  e.pause();
+  return applied;
+}
+
+Json replay_arena_record(const ArenaRecord& rec) {
+  require_complete(rec);
   const auto t0 = std::chrono::steady_clock::now();
   ArenaEngine e(rec.config);
   e.record_depth(true);

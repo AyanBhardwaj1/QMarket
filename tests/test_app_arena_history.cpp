@@ -4,6 +4,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -338,6 +339,182 @@ TEST_CASE("app/arena/history: sessions are recorded, listed, replayed, linked fr
     CHECK(call(router, "DELETE", "/api/arena/history/" + ids[2]).status == 204);
     CHECK(call(router, "DELETE", "/api/arena/history/" + ids[2]).status == 404);
     CHECK(Json::parse(call(router, "GET", "/api/arena/history").body)["sessions"].size() == 1);
+  }
+  std::filesystem::remove_all(dir);
+}
+
+namespace {
+// Pause, resume and speed move no simulated time; replays skip them.
+bool clock_control(const std::string& text) {
+  return text.find("\"control\"") != std::string::npos &&
+         (text.find("\"pause\"") != std::string::npos || text.find("\"resume\"") != std::string::npos ||
+          text.find("\"speed\"") != std::string::npos);
+}
+int status_of(const std::function<void()>& f) {
+  try {
+    f();
+  } catch (const net::ApiError& e) {
+    return e.status();
+  }
+  return 0;
+}
+}  // namespace
+
+TEST_CASE("app/arena/history: a fork stands exactly where the original stood, and the rest of the journal replays it to the same end") {
+  struct Case {
+    ArenaScenario sc;
+    bool bot;
+    std::uint64_t seed, script;
+  };
+  const Case cases[] = {{ArenaScenario::Normal, true, 31, 7001},
+                        {ArenaScenario::News, false, 32, 7002},
+                        {ArenaScenario::Volatile, true, 33, 7003}};
+  for (const Case& cs : cases) {
+    ArenaEngine live(config(cs.sc, cs.seed, cs.bot, 90.0));
+    play(live, cs.script);
+    REQUIRE(live.state() == ArenaState::Ended);
+    const ArenaRecord rec = make_arena_record("orig" + std::to_string(cs.seed), live, "2026-12-31T12:00:00Z");
+    REQUIRE(rec.journal.size() > 10);
+    // At the start, between messages, exactly at a message's time, near the end.
+    const double times[] = {0.0, 17.25, rec.journal[rec.journal.size() / 2].t, rec.end_t - 1.5};
+    for (const double T : times) {
+      const ArenaConfig fc = fork_config(rec, T);
+      CHECK(fc.forked_from == rec.id);
+      CHECK(fc.forked_at == T);
+      CHECK(fc.seed == rec.config.seed);
+      ArenaEngine fork(fc);
+      const std::size_t applied = fork_arena_record(rec, fork);
+      CHECK(fork.state() == ArenaState::Paused);
+      CHECK(fork.t() == T);
+      CHECK(fork.config_json()["forked_from"].as_string() == rec.id);
+      std::size_t expect = 0;
+      for (const auto& e : rec.journal) expect += e.t <= T && !clock_control(e.text);
+      CHECK(applied == expect);
+
+      // Continue with the original's remaining messages: the same session,
+      // fill for fill, to the same fingerprint.
+      fork.start();
+      ArenaEngine::Outbox out;
+      for (const auto& e : rec.journal) {
+        if (e.t <= T) continue;
+        fork.advance_to(e.t, out);
+        if (fork.state() == ArenaState::Ended) break;
+        if (!clock_control(e.text)) fork.handle(e.text, out);
+        out.clear();
+      }
+      if (fork.state() != ArenaState::Ended) fork.advance_to(rec.end_t, out);
+      if (fork.state() != ArenaState::Ended) fork.end(rec.reason, out);
+      CHECK(fork.digest() == rec.digest);
+      CHECK(fork.result().pnl == rec.pnl);
+      CHECK(fork.result().fills == rec.fills);
+      // A fork is never ranked, but its own record replays and verifies.
+      CHECK(rec.fills == 0 || !fork.result().ranked());
+      const ArenaRecord frec = make_arena_record("fork", fork, "2026-12-31T12:05:00Z");
+      CHECK(!frec.ranked());
+      const ArenaRecord back = ArenaRecord::from_json(Json::parse(frec.to_json().dump()));
+      CHECK(back.config.forked_from == rec.id);
+      CHECK(back.config.forked_at == T);
+      CHECK(back.summary_json()["forked_from"].as_string() == rec.id);
+      CHECK(replay_arena_record(back)["verified"].as_bool());
+    }
+  }
+}
+
+TEST_CASE("app/arena/history: forks are refused outside the recorded session") {
+  ArenaEngine live(config(ArenaScenario::Calm, 9, false, 60.0));
+  play(live, 99, 40.2);
+  ArenaRecord rec = make_arena_record("short", live, "2026-12-31T12:00:00Z");
+  REQUIRE(rec.reason == EndReason::Player);
+  CHECK(status_of([&] { fork_config(rec, -1.0); }) == 422);
+  CHECK(status_of([&] { fork_config(rec, rec.end_t); }) == 422);
+  CHECK(status_of([&] { fork_config(rec, rec.end_t + 5); }) == 422);
+  CHECK(status_of([&] { fork_config(rec, rec.end_t - 0.5); }) == 0);
+  // A completed session needs at least a second left to play.
+  ArenaEngine full(config(ArenaScenario::Calm, 10, false, 60.0));
+  play(full, 100);
+  const ArenaRecord frec = make_arena_record("full", full, "2026-12-31T12:00:00Z");
+  CHECK(status_of([&] { fork_config(frec, 59.5); }) == 422);
+  CHECK(status_of([&] { fork_config(frec, 59.0); }) == 0);
+  rec.journal_complete = false;
+  CHECK(status_of([&] { fork_config(rec, 10.0); }) == 409);
+}
+
+TEST_CASE("app/arena/history: POST /api/arena/sessions with 'from' forks a recorded session, paused, unranked") {
+  const auto dir = temp_dir("fork");
+  ArenaOptions opt;
+  opt.background_threads = false;
+  {
+    ArenaManager m(dir, opt);
+    net::Router router;
+    m.register_routes(router);
+    const auto res = call(router, "POST", "/api/arena/sessions", R"({"scenario":"normal","seed":21,"duration_s":60,"player":"orig"})");
+    REQUIRE(res.status == 201);
+    const std::string id = Json::parse(res.body)["id"].as_string();
+    {
+      const auto s = m.find(id);
+      auto conn = std::make_shared<Conn>();
+      s->attach(conn);
+      s->advance(4.0);
+      s->handle_message(R"({"type":"order","side":"buy","kind":"market","qty":3})");
+      s->advance(6.0);
+      s->handle_message(R"({"type":"order","side":"sell","kind":"market","qty":1})");
+      s->advance(4.0);
+      s->handle_message(R"({"type":"control","action":"end"})");
+    }
+    const std::size_t board_before = Json::parse(call(router, "GET", "/api/arena/leaderboard").body)["entries"].size();
+    REQUIRE(board_before == 1);
+
+    const auto fr = call(router, "POST", "/api/arena/sessions", R"({"from":{"session":")" + id + R"(","t":7},"speed":2,"player":"retry"})");
+    REQUIRE(fr.status == 201);
+    const Json fj = Json::parse(fr.body);
+    const std::string fid = fj["id"].as_string();
+    CHECK(fid != id);
+    CHECK(fj["config"]["forked_from"].as_string() == id);
+    CHECK(fj["config"]["forked_at"].as_number() == 7);
+    CHECK(fj["config"]["seed"].as_number() == 21);
+    CHECK(fj["config"]["duration_s"].as_number() == 60);
+    const Json info = Json::parse(call(router, "GET", "/api/arena/sessions/" + fid).body);
+    CHECK(info["state"].as_string() == "paused");
+    CHECK(info["t"].as_number() == 7);
+    {
+      const auto s = m.find(fid);
+      CHECK(s->speed() == 2);
+      CHECK(s->inspect([](const ArenaEngine& e) { return e.position(); }) == 3);  // the buy at 4 s, not the sell at 10 s
+      auto conn = std::make_shared<Conn>();
+      s->attach(conn);
+      REQUIRE(!conn->frames.empty());
+      CHECK(Json::parse(conn->frames.front())["state"].as_string() == "paused");  // waits for the player
+      s->advance(5.0);
+      CHECK(s->t() == 7);
+      s->handle_message(R"({"type":"control","action":"resume"})");
+      s->advance(2.0);
+      s->handle_message(R"({"type":"order","side":"sell","kind":"market","qty":3})");
+      s->advance(3.0);
+      s->handle_message(R"({"type":"control","action":"end"})");
+    }
+    // Recorded with its origin, replayable, and not on the board.
+    const Json list = Json::parse(call(router, "GET", "/api/arena/history").body)["sessions"];
+    REQUIRE(list.size() == 2);
+    CHECK(list.at(0)["id"].as_string() == fid);
+    CHECK(list.at(0)["forked_from"].as_string() == id);
+    CHECK(list.at(0)["forked_at"].as_number() == 7);
+    CHECK(list.at(0)["player"].as_string() == "retry");
+    CHECK(!list.at(0)["ranked"].as_bool());
+    CHECK(list.at(1)["forked_from"].is_null());
+    CHECK(Json::parse(call(router, "GET", "/api/arena/history/" + fid + "/replay").body)["verified"].as_bool());
+    CHECK(Json::parse(call(router, "GET", "/api/arena/leaderboard").body)["entries"].size() == board_before);
+
+    // Refusals.
+    CHECK(call(router, "POST", "/api/arena/sessions", R"({"from":{"session":"nope","t":1}})").status == 404);
+    CHECK(call(router, "POST", "/api/arena/sessions", R"({"from":{"session":")" + id + R"(","t":99}})").status == 422);
+    CHECK(call(router, "POST", "/api/arena/sessions", R"({"from":{"session":")" + id + R"(","t":1},"seed":4})").status == 422);
+    CHECK(call(router, "POST", "/api/arena/sessions", R"({"from":{"session":")" + id + R"("}})").status == 400);
+    CHECK(call(router, "POST", "/api/arena/sessions", R"({"from":"x"})").status == 400);
+    // A fork of a fork works too: its journal holds the whole history.
+    const auto ff = call(router, "POST", "/api/arena/sessions", R"({"from":{"session":")" + fid + R"(","t":10}})");
+    REQUIRE(ff.status == 201);
+    const auto s2 = m.find(Json::parse(ff.body)["id"].as_string());
+    CHECK(s2->inspect([](const ArenaEngine& e) { return e.position(); }) == 0);  // sold the 3 lots at 9 s
   }
   std::filesystem::remove_all(dir);
 }

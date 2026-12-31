@@ -63,7 +63,7 @@ struct ArenaRecord {
   bool journal_complete = true;
 
   bool ranked() const noexcept {
-    return (reason == EndReason::Completed || reason == EndReason::Player) && fills > 0;
+    return (reason == EndReason::Completed || reason == EndReason::Player) && fills > 0 && config.forked_from.empty();
   }
   /// The stored file.
   net::Json to_json() const;
@@ -78,6 +78,18 @@ ArenaRecord make_arena_record(std::string id, const ArenaEngine& e, std::string 
 
 /// "0123456789abcdef".
 std::string digest_hex(std::uint64_t d);
+
+/// Forking: a new live session that continues `rec` from session time t.
+/// fork_config() checks t (0 <= t < end, with at least a second left) and the
+/// journal (409 when incomplete) and returns the record's configuration
+/// marked as a fork. fork_arena_record() then rebuilds, in a fresh engine
+/// built from that configuration, the market and the player's state at t by
+/// applying the journal up to and including t, exactly as a replay does, and
+/// leaves the engine paused there with the player's resting and in-flight
+/// orders live. The applied messages are journaled again, so the fork's own
+/// record replays from t = 0. Returns the number of messages applied.
+ArenaConfig fork_config(const ArenaRecord& rec, double t);
+std::size_t fork_arena_record(const ArenaRecord& rec, ArenaEngine& e);
 
 /// Rebuilds a recorded session. The result is:
 ///   {"id", "verified", "digest", "recorded_digest", "recorded_with", "config",

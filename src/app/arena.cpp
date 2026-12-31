@@ -139,29 +139,48 @@ std::string ArenaManager::new_id_locked() {
 
 std::shared_ptr<ArenaSession> ArenaManager::create(const Json& req) {
   ArenaConfig cfg;
-  const std::string scenario = req.string_or("scenario", "normal");
-  const auto sc = parse_scenario(scenario);
-  if (!sc) throw ApiError::unprocessable("field 'scenario' must be one of calm, normal, volatile, news");
-  cfg.scenario = *sc;
+  bool has_seed = false;
+  // A fork takes its market (scenario, seed, length, bot) from the record;
+  // only the speed and the name may change.
+  std::optional<ArenaRecord> origin;
+  if (const Json* from = req.find("from"); from && !from->is_null()) {
+    if (!from->is_object()) throw net::JsonTypeError("field 'from': expected {\"session\", \"t\"}");
+    for (const char* k : {"scenario", "seed", "duration_s", "bot"})
+      if (req.find(k)) throw ApiError::unprocessable(std::string("field '") + k + "' cannot be combined with 'from': a fork keeps the recorded market");
+    const Json* sid = from->find("session");
+    if (!sid || !sid->is_string()) throw net::JsonTypeError("field 'from.session': expected a session id");
+    const Json* ft = from->find("t");
+    if (!ft || !ft->is_number()) throw net::JsonTypeError("field 'from.t': expected a number of seconds");
+    origin = history_->load(sid->as_string());
+    if (!origin) throw ApiError::not_found("no recorded arena session '" + sid->as_string() + "'");
+    cfg = fork_config(*origin, ft->as_number());
+    has_seed = true;
+    cfg.player = sanitize_player_name(req.string_or("player", cfg.player));
+  } else {
+    const std::string scenario = req.string_or("scenario", "normal");
+    const auto sc = parse_scenario(scenario);
+    if (!sc) throw ApiError::unprocessable("field 'scenario' must be one of calm, normal, volatile, news");
+    cfg.scenario = *sc;
 
-  const Json* seed = req.find("seed");
-  const bool has_seed = seed && !seed->is_null();
-  if (has_seed) {
-    if (!seed->is_number()) throw net::JsonTypeError("field 'seed': expected an integer");
-    const double s = seed->as_number();
-    if (!std::isfinite(s) || s != std::trunc(s)) throw net::JsonTypeError("field 'seed': expected an integer");
-    if (s < 0 || s > kMaxSeed) throw ApiError::unprocessable("field 'seed' must be an integer between 0 and 2^53");
-    cfg.seed = static_cast<std::uint64_t>(s);
+    const Json* seed = req.find("seed");
+    has_seed = seed && !seed->is_null();
+    if (has_seed) {
+      if (!seed->is_number()) throw net::JsonTypeError("field 'seed': expected an integer");
+      const double s = seed->as_number();
+      if (!std::isfinite(s) || s != std::trunc(s)) throw net::JsonTypeError("field 'seed': expected an integer");
+      if (s < 0 || s > kMaxSeed) throw ApiError::unprocessable("field 'seed' must be an integer between 0 and 2^53");
+      cfg.seed = static_cast<std::uint64_t>(s);
+    }
+
+    cfg.duration_s = req.number_or("duration_s", 300.0);
+    if (!(cfg.duration_s >= 60.0 && cfg.duration_s <= 3600.0))
+      throw ApiError::unprocessable("field 'duration_s' must be between 60 and 3600 simulated seconds");
+    cfg.bot = req.bool_or("bot", true);
+    cfg.player = sanitize_player_name(req.string_or("player", "anon"));
   }
-
-  cfg.duration_s = req.number_or("duration_s", 300.0);
-  if (!(cfg.duration_s >= 60.0 && cfg.duration_s <= 3600.0))
-    throw ApiError::unprocessable("field 'duration_s' must be between 60 and 3600 simulated seconds");
   cfg.speed = req.number_or("speed", 1.0);
   if (!(cfg.speed >= 0.25 && cfg.speed <= 20.0))
     throw ApiError::unprocessable("field 'speed' must be between 0.25 and 20");
-  cfg.bot = req.bool_or("bot", true);
-  cfg.player = sanitize_player_name(req.string_or("player", "anon"));
 
   std::string id;
   std::vector<std::shared_ptr<ArenaSession>> evicted;
@@ -221,6 +240,9 @@ std::shared_ptr<ArenaSession> ArenaManager::create(const Json& req) {
       if (recorded) e.session = id;
       board->add(std::move(e));
     });
+    // Rebuilt before publication: no client can see the session until it
+    // stands, paused, at the fork time.
+    if (origin) session->prepare([&](ArenaEngine& e) { return fork_arena_record(*origin, e); });
   } catch (...) {
     std::lock_guard<std::mutex> lk(mu_);
     --reserved_;

@@ -361,8 +361,21 @@ Request: `{"scenario": "calm|normal|volatile|news", "seed": 123, "duration_s": 3
 `seed` is optional and random when absent; `duration_s` is in simulated seconds, from 60 to
 3,600.
 
+To take over a recorded session at session time `t`, send
+`{"from": {"session": "<history id>", "t": 30}, "speed": 1, "player": "anon"}` instead.
+* The market comes from the record. `scenario`, `seed`, `duration_s` and `bot` are refused
+  alongside `from` (422).
+* The new session is rebuilt from the record's journal up to and including `t`: the book,
+  the hidden fair value, both accounts, and the player's resting and in-flight orders. It
+  starts paused at `t` and waits for a `resume`.
+* `t` must be before the recorded end and leave at least one second to play (422). An unknown
+  session gives 404, and an incomplete journal 409.
+* Forks are recorded like any session, with `forked_from` and `forked_at` in their
+  configuration, and are never ranked.
+
 Response (201):
-`{"id": "3f9c2a7be104", "ws": "/ws/arena/3f9c2a7be104", "config": {"scenario", "seed", "duration_s", "tick_size": 0.01, "lot_shares": 100, "maker_rebate_ticks": 0.2, "taker_fee_ticks": 0.3, "limits": {"max_position": 100, "max_order_qty": 50, "max_open_orders": 20}}}`
+`{"id": "3f9c2a7be104", "ws": "/ws/arena/3f9c2a7be104", "config": {"scenario", "seed", "duration_s", "tick_size": 0.01, "lot_shares": 100, "maker_rebate_ticks": 0.2, "taker_fee_ticks": 0.3, "limits": {"max_position": 100, "max_order_qty": 50, "max_open_orders": 20}}}`,
+with `"forked_from"` and `"forked_at"` added for a fork.
 
 ### `GET /api/arena/sessions/:id`
 `{"id", "state": "waiting|running|paused|ended", "t", "report": null | {...}}`
@@ -453,7 +466,8 @@ It applies the message, except pause, resume and speed controls, which move no s
 time. It then runs to the recorded end time and compares the fingerprints.
 
 #### `GET /api/arena/history`
-`{"sessions": [{"id", "ended_at", "player", "scenario", "seed", "duration_s", "bot", "end_t",
+`{"sessions": [{"id", "ended_at", "player", "scenario", "seed", "duration_s", "bot",
+"forked_from" | null, "forked_at" | null, "end_t",
 "reason": "completed|player|deleted|abandoned|shutdown", "ranked", "pnl", "fills",
 "markout_5s", "bot_pnl" | null, "actions", "replayable", "desk_version"}]}`, newest first.
 `actions` counts the recorded messages. `replayable` is false when more than 20,000 arrived,
@@ -478,8 +492,9 @@ One entry of the list (404 when unknown).
   orders do in this build.
 * `depth` holds the top five levels of each side and the player's resting orders at every
   1-second sample, aligned with `report.mid.t`.
-* An incomplete journal gives 409. A 300-second session with 430 actions rebuilds in about
-  15 ms; an hour with 5,100 actions in about 165 ms (731 KB of JSON).
+* An incomplete journal gives 409. A 300-second session with 430 actions rebuilds in under
+  20 ms, and an hour with 5,100 actions in under 200 ms (731 KB of JSON). Records take about
+  90 bytes per action.
 
 #### `DELETE /api/arena/history/:id`
 Forgets the record and returns 204. Leaderboard entries stay.

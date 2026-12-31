@@ -125,6 +125,11 @@ struct ArenaConfig {
   double warmup_s = 60.0;
   ArenaLimits limits;
   ArenaBotParams bot_params;
+  /// A fork continues a recorded session from `forked_at`: the market and the
+  /// player's state up to then are rebuilt from that record's journal. Empty
+  /// for a fresh session. Forks are never ranked.
+  std::string forked_from;
+  double forked_at = 0.0;
 };
 
 /// Summary of an ended session (leaderboard input).
@@ -137,9 +142,10 @@ struct ArenaResult {
   std::size_t fills = 0;
   double markout_5s = 0.0;  // ticks per lot
   EndReason reason = EndReason::Completed;
-  /// Completed or ended by the player, with at least one fill.
+  bool forked = false;
+  /// Completed or ended by the player, with at least one fill, and not a fork.
   bool ranked() const noexcept {
-    return (reason == EndReason::Completed || reason == EndReason::Player) && fills > 0;
+    return (reason == EndReason::Completed || reason == EndReason::Player) && fills > 0 && !forked;
   }
 };
 

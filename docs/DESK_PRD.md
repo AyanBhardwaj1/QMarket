@@ -412,9 +412,18 @@ whose market behaves differently is still replayed, but marked as not matching.
   beneath, with a shared cursor.
 * Each fill shows its 5-second markout; selecting a fill jumps to it.
 
+**Taking over.** From any second of a replay, the player can start a new live session that
+continues from that moment. It has the same market, the same position and the same resting
+orders, and starts paused until the player resumes. The report compares the result with the
+original, and since everything before the fork is shared, the difference measures the new
+decisions alone. Forks are practice: they are recorded and replayable, but never ranked, so
+nobody can retry a good moment until the result is lucky.
+
 **Acceptance.**
 * Replays reproduce live sessions byte for byte in every scenario, with and without the bot,
   whatever the clock chunking. Pauses, rejections and cancels are included.
+* A fork stands exactly where the original stood at its fork time. Fed the rest of the
+  original's messages, it ends with the original's fingerprint.
 * A changed journal no longer verifies.
 * Records survive restarts and keep their order. The newest 100 are kept.
 * An hour-long session rebuilds in well under a second.

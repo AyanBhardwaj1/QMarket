@@ -96,6 +96,13 @@ class ArenaSession : public std::enable_shared_from_this<ArenaSession> {
     std::lock_guard<std::mutex> lk(mu_);
     return f(engine_);
   }
+  /// Runs `f(ArenaEngine&)` under the session lock. Only for a session that
+  /// is not yet published (forking): nothing it produces reaches a client.
+  template <class F>
+  auto prepare(F&& f) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return f(engine_);
+  }
 
  private:
   class Socket;

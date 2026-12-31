@@ -219,6 +219,7 @@ function trading(page, ctx, id) {
         h('div', { class: 'clock', title: 'Market time remaining' }, h('span', { class: 'visually-hidden', text: 'Time remaining' }), clockTime, clockTrack),
         pauseBtn, h('label', { class: 'visually-hidden', for: 'arena-speed', text: 'Speed' }), speedSel, h('div', { class: 'popover-anchor' }, helpBtn, help), endBtn));
     const banner = h('div', { 'aria-live': 'assertive' });
+    const forkNote = h('div');
 
     // Readouts
     const ro = (label, sub) => {
@@ -303,8 +304,8 @@ function trading(page, ctx, id) {
     const feed = h('ul', { class: 'feed', 'aria-live': 'polite', 'aria-relevant': 'additions' });
     const feedCard = h('section', { class: 'card card-tight feed-card', 'aria-label': 'Activity' }, h('h2', { class: 'card-title', text: 'Activity' }), h('div', { class: 'mt-8' }, feed));
 
-    wrap.append(bar, banner, readouts, h('div', { class: 'arena-main' }, chartCard, ladderCard), h('div', { class: 'arena-lower' }, ticket, ordersCard, feedCard));
-    el = { pauseBtn, speedSel, helpBtn, help, endBtn, stateEl, clockTime, clockFill, clockTrack, title, meta, banner, R, canvas, tipEl, winSeg, ladderRows, spreadCell, sideSeg, kindF, kindHint, priceInput, priceErr, priceSub, priceField, qtyF, qtySub, sendBtn, ticketErr, ordersHost, feed };
+    wrap.append(bar, banner, forkNote, readouts, h('div', { class: 'arena-main' }, chartCard, ladderCard), h('div', { class: 'arena-lower' }, ticket, ordersCard, feedCard));
+    el = { pauseBtn, speedSel, helpBtn, help, endBtn, stateEl, clockTime, clockFill, clockTrack, title, meta, banner, forkNote, R, canvas, tipEl, winSeg, ladderRows, spreadCell, sideSeg, kindF, kindHint, priceInput, priceErr, priceSub, priceField, qtyF, qtySub, sendBtn, ticketErr, ordersHost, feed };
 
     pauseBtn.addEventListener('click', () => togglePause());
     speedSel.addEventListener('change', () => send({ type: 'control', action: 'speed', value: Number(speedSel.value) }));
@@ -399,7 +400,13 @@ function trading(page, ctx, id) {
         S.state = m.state || S.state;
         if (S.cfg) {
           if (S.cfg.scenario) el.title.textContent = `${SCEN_NAME[S.cfg.scenario] || S.cfg.scenario} market`;
-          if (S.cfg.seed !== undefined && S.cfg.seed !== null) el.meta.textContent = `Seed ${S.cfg.seed}`;
+          if (S.cfg.seed !== undefined && S.cfg.seed !== null) el.meta.textContent = `Seed ${S.cfg.seed}${S.cfg.forked_from ? ` · taken over at ${F.clock(S.cfg.forked_at)}` : ''}`;
+          if (S.cfg.forked_from && !S.seeded) seedFromOrigin(S.cfg.forked_from, S.cfg.forked_at);
+          if (S.cfg.forked_from && S.state !== 'running' && S.state !== 'ended' && !el.forkNote.firstChild) {
+            replace(el.forkNote, callout('info', `Taking over at ${F.clock(S.cfg.forked_at)}`,
+              h('p', { text: 'The same market, with your position and resting orders exactly as they were at that second. The clock waits for you: press Resume, or Space, when you are ready. Taking over is practice, so this session does not go on the leaderboard.' }),
+              h('p', { class: 'mt-8' }, h('a', { href: `#/arena/replay/${encodeURIComponent(S.cfg.forked_from)}`, text: 'Watch the original session' }))));
+          }
           const L = S.cfg.limits || {};
           el.qtyF.input.max = L.max_order_qty || 50;
           if (!sessionSettings(id)) rememberSession(id, { scenario: S.cfg.scenario, seed: S.cfg.seed, duration_s: S.cfg.duration_s });
@@ -428,6 +435,28 @@ function trading(page, ctx, id) {
       case 'end': onEnd(m.report); break;
       default: break;
     }
+  }
+
+  // A fork joins at its fork time, so the chart would start empty: fill in the
+  // market and the player's fills before it from the original's replay.
+  function seedFromOrigin(orig, T) {
+    S.seeded = true;
+    get(`/api/arena/history/${encodeURIComponent(orig)}/replay`, { signal: ctx.signal }).then((R) => {
+      if (destroyed) return;
+      const rep = R.report || {}, D = R.depth || {};
+      const t = (rep.mid && rep.mid.t) || [], mid = (rep.mid && rep.mid.value) || [];
+      const first = S.hist.length ? S.hist[0].t : Infinity;
+      const pre = [];
+      for (let i = 0; i < t.length && t[i] < Math.min(T, first); i++) {
+        const b = D.bids && D.bids[i] && D.bids[i][0], a = D.asks && D.asks[i] && D.asks[i][0];
+        pre.push({ t: t[i], mid: mid[i], bid: b ? b[0] : null, ask: a ? a[0] : null });
+      }
+      S.hist.unshift(...pre);
+      const firstFill = S.fills.length ? S.fills[0].t : Infinity;
+      S.fills.unshift(...(rep.fills_list || []).filter((f) => f.t <= T && f.t < firstFill)
+        .map((f) => ({ t: f.t, side: f.side, price: f.price, qty: f.qty, liquidity: f.liquidity })));
+      dirty = true;
+    }).catch(() => { /* the chart simply starts at the fork */ });
   }
 
   function onTick(m) {
@@ -647,6 +676,7 @@ function trading(page, ctx, id) {
     const map = { connecting: ['neutral', 'Connecting'], waiting: ['neutral', 'Ready'], running: ['good', 'Live'], paused: ['warn', 'Paused'], ended: ['neutral', 'Ended'], offline: ['bad', 'Disconnected'] };
     const [tone, word] = map[S.state] || ['neutral', S.state];
     replace(el.stateEl, status(tone, word));
+    if (S.state === 'running' && el.forkNote) clear(el.forkNote);
     const dur = (S.cfg && S.cfg.duration_s) || settings.duration_s || null;
     const rem = S.remaining ?? (dur !== null ? dur - S.t : null);
     el.clockTime.textContent = rem !== null ? F.clock(Math.max(0, rem)) : '—:—';
@@ -673,12 +703,12 @@ function trading(page, ctx, id) {
     const L = (S.cfg && S.cfg.limits) || {};
     const R = el.R;
     const near = L.max_position && Math.abs(y.position) >= 0.8 * L.max_position;
-    setRO(R.pos, `${F.signedNum(y.position, 0)} lots`, near ? 'warn' : null, near ? `Near the ±${F.int(L.max_position)} limit` : y.position ? (y.position > 0 ? 'Long' : 'Short') : 'Flat');
+    setRO(R.pos, `${F.signedNum(y.position, 0)} ${Math.abs(y.position) === 1 ? 'lot' : 'lots'}`, near ? 'warn' : null, near ? `Near the ±${F.int(L.max_position)} limit` : y.position ? (y.position > 0 ? 'Long' : 'Short') : 'Flat');
     setRO(R.pnl, F.signedMoney(y.pnl), y.pnl > 0 ? 'pos' : y.pnl < 0 ? 'neg' : null);
     setRO(R.cash, F.signedMoney(y.cash), null, 'From trades, after fees');
     setRO(R.fees, F.signedMoney(-y.fees), null, y.fees <= 0 ? 'Rebates exceed fees' : 'Fees exceed rebates');
     setRO(R.vol, F.int(y.volume), null);
-    if (S.bot) setRO(R.bot, F.signedMoney(S.bot.pnl), S.bot.pnl > 0 ? 'pos' : S.bot.pnl < 0 ? 'neg' : null, `Position ${F.signedNum(S.bot.position, 0)} lots`);
+    if (S.bot) setRO(R.bot, F.signedMoney(S.bot.pnl), S.bot.pnl > 0 ? 'pos' : S.bot.pnl < 0 ? 'neg' : null, `Position ${F.signedNum(S.bot.position, 0)} ${Math.abs(S.bot.position) === 1 ? 'lot' : 'lots'}`);
     else setRO(R.bot, 'No bot', null, 'Off for this session');
   }
   function renderLadder() {
@@ -960,6 +990,7 @@ function trading(page, ctx, id) {
     const metaBits = [badge('Simulated market', 'badge-synth')];
     if (scenario) metaBits.push(badge(`${SCEN_NAME[scenario] || scenario} market`));
     if (seed !== undefined && seed !== null) metaBits.push(badge(`Seed ${seed}`));
+    if (cfg.forked_from) metaBits.push(badge(`Taken over at ${F.clock(cfg.forked_at)}`));
     const again = (sameSeed) => {
       const next = { scenario: scenario || 'normal' };
       if (sset.duration_s || cfg.duration_s) next.duration_s = sset.duration_s || cfg.duration_s;
@@ -985,8 +1016,23 @@ function trading(page, ctx, id) {
       stat({ label: 'Fills', value: F.int(r.fills), sub: `${F.int(r.volume)} lots traded` }),
       stat({ label: 'Maker share', value: F.pct(r.maker_share, 0), means: 'Share of your volume from resting orders, which earn the rebate.' }),
       stat({ label: 'Average edge', value: `${F.signedNum(r.edge_ticks, 2)} ticks`, means: 'Distance from the mid at each fill, in your favour. Positive means you bought below or sold above the mid.' }),
-      stat({ label: 'Largest position', value: `${F.int(r.max_abs_position)} lots` }),
+      stat({ label: 'Largest position', value: F.plural(r.max_abs_position, 'lot') }),
       stat({ label: 'Worst drawdown', value: F.money(Math.abs(r.max_drawdown || 0)), tone: Math.abs(r.max_drawdown || 0) > 0 ? 'bad' : null, means: 'Biggest fall in profit from a previous high.' })));
+    if (cfg.forked_from) {
+      // Everything before the fork is shared, so the difference is what the new decisions made.
+      const cmp = h('div', { class: 'mt-16', 'aria-live': 'polite' });
+      wrap.appendChild(cmp);
+      get(`/api/arena/history/${encodeURIComponent(cfg.forked_from)}`, { signal: ctx.signal }).then((o) => {
+        const d = Math.round((r.pnl - o.pnl) * 100) / 100;
+        const verdict = d > 0 ? `${F.money(d)} better than the original` : d < 0 ? `${F.money(-d)} worse than the original` : 'the same as the original';
+        replace(cmp, callout(d > 0 ? 'good' : d < 0 ? 'warn' : 'info', 'Against the original session',
+          h('p', { text: `In the original you finished at ${F.signedMoney(o.pnl)} from ${F.plural(o.fills, 'fill')}. Taking over at ${F.clock(cfg.forked_at)}, with the same market and the same start, you finished at ${F.signedMoney(r.pnl)}: ${verdict}.` }),
+          h('p', { class: 'mt-8' }, h('a', { href: `#/arena/replay/${encodeURIComponent(cfg.forked_from)}`, text: 'Watch the original' }))));
+      }).catch((e) => {
+        if (isAbort(e)) return;
+        replace(cmp, callout('info', 'The original session is no longer recorded', h('p', { text: 'Its recording was deleted or replaced by newer sessions, so there is nothing to compare with.' })));
+      });
+    }
     const mkHost = h('div'), fvHost = h('div');
     const mk5 = mk['5'];
     wrap.appendChild(h('div', { class: 'grid cols-side' },

@@ -163,13 +163,37 @@ with a demo universe and a demo portfolio, so every page has data immediately.
 | Option | Default | Effect |
 |---|---|---|
 | `--host ADDR` | `127.0.0.1` | Interface to bind. A non-loopback address prints a warning. |
-| `--port N` | `8740` | Port; `0` picks a free one. |
+| `--port N` | `8740` | Port; `0` picks a free one. Without `--port`, a busy 8740 moves the Desk to a free port. |
 | `--data-dir DIR` | `$QMARKET_HOME`, else `~/.qmarket` | Workspace folder. |
 | `--web-root DIR` | embedded copy | Serve the interface from disk, for development. |
 | `--threads N` | cores, at least 2 | Request worker threads. |
-| `--open` | off | Open the interface in the default browser. |
+| `--open` | off | Open the interface in the default browser, or the one already running. |
 | `--verbose` | off | Log every request. |
 | `--check` | | Self-test, described below. |
+
+Launching the Desk again while it runs is safe. Before binding, it calls `/api/health` on its
+port.
+* If the answer comes from a QMarket Desk on the same workspace (it reports
+  `"app": "qmarket-desk"` and its folder), the new launch opens that instance when given
+  `--open`, and exits 0.
+* If the port belongs to another program, or to a Desk on another workspace, the new launch
+  binds a free port instead, unless `--port` was given. In that case it stops with an error
+  naming the owner.
+
+A bind that loses a race for the port falls back in the same way. Ctrl+C, `SIGTERM` and
+`SIGHUP` (closing the terminal) stop the server cleanly, unless hangups were already ignored
+(`nohup`).
+
+**Installing.** `cmake --install build` installs:
+* `qmarket_desk`, with the interface embedded;
+* a desktop entry (`qmarket-desk.desktop`, which runs `qmarket_desk --open` in a terminal);
+* a scalable icon;
+* the documentation.
+
+From the build directory, `cpack -G TGZ` and `cpack -G DEB` build a tarball and a Debian
+package. The package's dependencies are read from the binary by `dpkg-shlibdeps`: libc6,
+libgcc-s1 and libstdc++6. The stripped executable is about 2.3 MB. CI builds both packages on
+every push and keeps them as workflow artifacts.
 
 `--check` starts the server on a free port with a temporary workspace and calls every
 service over loopback HTTP. It checks the shape of each response and that the embedded
@@ -309,6 +333,35 @@ spread captured plus the 0.2-tick maker rebate, and that margin is the bot's pro
 around the mid with the same model and no forecast, it loses −170 ± 36 per session, with 2 of
 24 positive. A player who quotes symmetrically around the mid meets the result of §3.1 at first
 hand.
+
+**Replays by event sourcing.** Each session is recorded as its configuration plus the client
+messages, each stamped with the session time at which the engine handled it. No prices are
+stored.
+
+The simulator is only ever stepped, never jumped, so the market depends on the seed and those
+stamps and not on how the wall clock was chunked. A fresh engine advanced to each stamp
+(`advance_to`) and fed the message therefore rebuilds the session. A 64-bit FNV-1a
+fingerprint proves it: it covers every fill, both accounts, the clock and the end reason.
+
+The tests compare end reports byte for byte against the live sessions:
+* in all four scenarios, with and without the bot;
+* with the clock advanced in random steps;
+* with pauses, rejected orders, cancels and early ends.
+
+A record costs about 90 bytes per action. Rebuilding a 300-second session with 430 actions
+takes under 20 ms, and an hour with 5,100 actions under 200 ms. The replay also derives what
+the live session never stored: the top five levels of the book and the player's resting orders
+at every second, and each fill's 5-second markout.
+
+The same machinery gives **take-overs**: a new live session that applies a record's journal
+up to a chosen second, then hands the player a paused market from there. The book, the hidden
+fair value, both accounts and the player's resting and in-flight orders are all exactly as
+they were. The tests check the claim directly. They fork at the start, between messages,
+exactly at a message's time and near the end, then feed the fork the rest of the original
+journal: it ends with the original's fingerprint, fill for fill. Since everything before the
+fork is shared, the report's comparison with the original isolates the effect of the new
+decisions. Forks are never ranked, so a good moment cannot be retried until the result is
+lucky.
 
 ### 2.5 Architecture and security
 

@@ -174,6 +174,7 @@ ArenaResult ArenaEngine::result() const {
   r.fills = player_.fills;
   r.markout_5s = player_.markout_qty[1] > 0 ? r4(player_.markout_sum[1] / player_.markout_qty[1]) : 0.0;
   r.reason = end_reason_.value_or(EndReason::Completed);
+  r.forked = !cfg_.forked_from.empty();
   return r;
 }
 
@@ -195,14 +196,19 @@ Json ArenaEngine::config_json() const {
   Json limits = Json::object({{"max_position", cfg_.limits.max_position},
                               {"max_order_qty", cfg_.limits.max_order_qty},
                               {"max_open_orders", cfg_.limits.max_open_orders}});
-  return Json::object({{"scenario", scenario_name(cfg_.scenario)},
-                       {"seed", static_cast<double>(cfg_.seed)},
-                       {"duration_s", cfg_.duration_s},
-                       {"tick_size", cfg_.tick_size},
-                       {"lot_shares", cfg_.lot_shares},
-                       {"maker_rebate_ticks", cfg_.maker_rebate_ticks},
-                       {"taker_fee_ticks", cfg_.taker_fee_ticks},
-                       {"limits", std::move(limits)}});
+  Json j = Json::object({{"scenario", scenario_name(cfg_.scenario)},
+                         {"seed", static_cast<double>(cfg_.seed)},
+                         {"duration_s", cfg_.duration_s},
+                         {"tick_size", cfg_.tick_size},
+                         {"lot_shares", cfg_.lot_shares},
+                         {"maker_rebate_ticks", cfg_.maker_rebate_ticks},
+                         {"taker_fee_ticks", cfg_.taker_fee_ticks},
+                         {"limits", std::move(limits)}});
+  if (!cfg_.forked_from.empty()) {
+    j["forked_from"] = cfg_.forked_from;
+    j["forked_at"] = cfg_.forked_at;
+  }
+  return j;
 }
 
 // -------------------------------------------------------------- lifecycle

@@ -705,6 +705,7 @@ dialog.modal.palette-dialog { width: min(640px, calc(100vw - 24px)); margin-top:
 .replay-play { min-width: 104px; }
 .replay-scrub { flex: 1 1 220px; min-width: 0; accent-color: var(--own); height: 28px; }
 .replay-time { font-variant-numeric: tabular-nums; color: var(--text-2); font-size: 13px; min-width: 92px; text-align: right; }
+.replay-take { white-space: nowrap; min-width: 168px; justify-content: center; }
 .replay-book { min-width: 0; }
 .replay-readouts { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin: 14px 0 0; font-size: 13px; }
 .replay-readouts dt { color: var(--text-3); }

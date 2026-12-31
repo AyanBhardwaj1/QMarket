@@ -2,7 +2,7 @@
 // messages the player sent (GET /api/arena/history/:id/replay), with a scrubber over the
 // session, the order book at every second, the account path and each fill's markout.
 
-import { get, del, errorMessage, isAbort } from '../api.js';
+import { get, post, del, errorMessage, isAbort } from '../api.js';
 import {
   h, clear, replace, pageHead, card, button, icon, table, callout, stat, segmented, prefs, badge,
   loadingState, errorState, emptyState, confirmDialog, toast,
@@ -37,7 +37,9 @@ export function historyCard(ctx) {
       { key: 'player', label: 'Player' },
       { key: 'scenario', label: 'Market', format: (v) => SCEN_NAME[v] || v },
       { key: 'end_t', label: 'Length', num: true, render: (x) => `${F.clock(x.end_t)} of ${F.clock(x.duration_s)}` },
-      { key: 'reason', label: 'Outcome', format: (v) => END_TEXT[v] || v },
+      { key: 'reason', label: 'Outcome', render: (x) => (x.forked_from
+        ? h('span', null, END_TEXT[x.reason] || x.reason, h('span', { class: 'fine muted', text: ` · taken over at ${F.clock(x.forked_at)}` }))
+        : END_TEXT[x.reason] || x.reason) },
       { key: 'pnl', label: 'Profit', num: true, render: (x) => h('span', { class: x.pnl < 0 ? 'neg' : x.pnl > 0 ? 'pos' : null, text: F.signedMoney(x.pnl) }) },
       { key: 'fills', label: 'Fills', num: true, format: F.int },
       { key: 'id', label: 'Replay', render: (x) => (x.replayable
@@ -101,6 +103,7 @@ export function replayView(page, ctx, id) {
     const meta = [badge('Simulated market', 'badge-synth'), badge(`${scen} market`)];
     if (cfg.seed !== undefined) meta.push(badge(`Seed ${cfg.seed}`));
     if (cfg.player) meta.push(badge(cfg.player));
+    if (cfg.forked_from) meta.push(badge(`Taken over at ${F.clock(cfg.forked_at)}`));
     const playAgain = () => {
       prefs.set('qmd.arena.next', { scenario: cfg.scenario || 'normal', duration_s: cfg.duration_s, bot: cfg.bot !== false, seed: cfg.seed });
       ctx.navigate('#/arena');
@@ -150,6 +153,30 @@ export function replayView(page, ctx, id) {
     const scrub = h('input', { type: 'range', class: 'replay-scrub', min: 0, max: N - 1, step: 1, value: 0, 'aria-label': 'Session time' });
     const timeEl = h('span', { class: 'replay-time', 'aria-hidden': 'true' });
     scrub.addEventListener('input', () => { stop(); pos = Number(scrub.value); show(Number(scrub.value), true); });
+
+    // Taking over: a new live session rebuilt from this record up to the chosen second.
+    const endT = R.end ? R.end.t : T[N - 1];
+    const canFork = (t) => typeof t === 'number' && t < endT && t <= (cfg.duration_s || 0) - 1;
+    const takeLabel = h('span', { text: 'Take over here' });
+    const takeBtn = button('', { cls: 'replay-take', iconName: 'flag', onClick: () => takeOver() });
+    takeBtn.appendChild(takeLabel);
+    async function takeOver() {
+      stop();
+      const t = T[cur];
+      if (!canFork(t)) return;
+      const arena = prefs.get('qmd.arena', {}) || {};
+      const body = { from: { session: id, t }, speed: Number(arena.speed) || 1 };
+      const name = prefs.get('qmd.player', '') || cfg.player;
+      if (name) body.player = name;
+      takeBtn.disabled = true;
+      try {
+        const r = await post('/api/arena/sessions', body);
+        ctx.navigate(`#/arena/${encodeURIComponent(r.id)}`);
+      } catch (e) {
+        takeBtn.disabled = false;
+        toast(errorMessage(e), 'bad');
+      }
+    }
 
     /* ---- charts ---- */
     const priceHost = h('div'), acctHost = h('div');
@@ -241,6 +268,9 @@ export function replayView(page, ctx, id) {
       if (String(scrub.value) !== String(cur)) scrub.value = String(cur);
       const t = T[cur];
       timeEl.textContent = `${F.clock(t)} / ${F.clock(T[N - 1])}`;
+      takeLabel.textContent = `Take over at ${F.clock(t)}`;
+      takeBtn.disabled = !canFork(t);
+      takeBtn.title = canFork(t) ? 'Start a live session from this second: same market, your position and orders as they were' : 'The session ended here; pick an earlier moment';
       scrub.setAttribute('aria-valuetext', `${F.clock(t)} of ${F.clock(T[N - 1])}`);
       const bids = (D.bids && D.bids[cur]) || [], asks = (D.asks && D.asks[cur]) || [];
       const mine = new Map();
@@ -285,9 +315,9 @@ export function replayView(page, ctx, id) {
       show(cur, true);
     }
 
-    const controls = h('div', { class: 'replay-controls' }, playBtn, speedSeg.el, scrub, timeEl);
+    const controls = h('div', { class: 'replay-controls' }, playBtn, speedSeg.el, scrub, timeEl, takeBtn);
     wrap.appendChild(card({
-      title: 'Session replay', sub: 'Drag the slider or press Play. The book on the right is the market at that second, with your resting orders.', cls: 'mt-16',
+      title: 'Session replay', sub: 'Drag the slider or press Play. The book on the right is the market at that second, with your resting orders. Take over to trade on from any second, against the same market.', cls: 'mt-16',
       body: [controls, h('div', { class: 'arena-main mt-12' },
         h('div', null, priceHost, h('h3', { class: 'field-label mt-16', text: 'Profit and loss' }), acctHost),
         h('section', { class: 'replay-book', 'aria-label': 'Order book at the selected time' }, ladder, readouts, live))],
