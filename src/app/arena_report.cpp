@@ -102,13 +102,20 @@ Json ArenaEngine::build_report() const {
     r["bot"] = Json();
   r["fair_value"] = Json::object({{"t", Json(path_t_)}, {"value", Json(path_fv_)}});
   r["mid"] = Json::object({{"t", Json(path_t_)}, {"value", Json(path_mid_)}});
+  r["account_path"] = Json::object({{"t", Json(path_t_)},
+                                    {"position", Json(path_pos_)},
+                                    {"pnl", Json(path_pnl_)},
+                                    {"bot_pnl", cfg_.bot ? Json(path_bot_pnl_) : Json()}});
   Json fills = Json::array();
   for (const FillRecord& f : fills_)
     fills.push_back(Json::object({{"t", std::round(f.t * 1000.0) / 1000.0},
                                   {"side", f.side == Side::Buy ? "buy" : "sell"},
                                   {"price", f.price},
                                   {"qty", f.qty},
-                                  {"liquidity", f.maker ? "maker" : "taker"}}));
+                                  {"liquidity", f.maker ? "maker" : "taker"},
+                                  {"markout_5s", std::isfinite(f.markout[1])
+                                                     ? Json(std::round(f.markout[1] * 1e4) / 1e4)
+                                                     : Json()}}));
   r["fills_list"] = std::move(fills);
   r["insights"] = Json(build_insights());
   return r;

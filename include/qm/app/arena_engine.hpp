@@ -57,6 +57,15 @@
 // maker share and markouts are 0 when they have no data.
 //
 // The fundamental is never sent before the `end` report.
+//
+// Journal and replay. Every client message handled before the end is kept
+// with the session time at which it was handled. Because the market depends
+// only on the seed and on those stamped messages, a new engine with the same
+// configuration reproduces the session exactly. It is driven with
+// advance_to(t) and handle(text) for each entry, then advanced to the end
+// time (arena_replay.hpp). pause, resume and speed controls move no simulated
+// time and are skipped on replay. digest() fingerprints the outcome, so a
+// replay can prove it matched the recording.
 
 #include <cstdint>
 #include <deque>
@@ -121,6 +130,7 @@ struct ArenaConfig {
 /// Summary of an ended session (leaderboard input).
 struct ArenaResult {
   std::string player;
+  double t = 0.0;  // session time at the end
   ArenaScenario scenario = ArenaScenario::Normal;
   std::uint64_t seed = 0;
   double pnl = 0.0;  // currency
@@ -148,6 +158,25 @@ class ArenaEngine final : private sim::BookObserver {
   static constexpr std::size_t kMaxMessageBytes = 8192;
   static constexpr std::size_t kMaxPendingActions = 256;  // player requests in flight
   static constexpr double kMarkoutHorizons[3] = {1.0, 5.0, 30.0};
+  static constexpr std::size_t kMaxJournal = 20000;  // messages; a longer session is not replayable
+
+  /// A handled client message and the session time at which it was handled.
+  struct JournalEntry {
+    double t = 0.0;
+    std::string text;
+  };
+  /// One 1-second sample of the book (top levels) and the player's resting
+  /// orders, recorded only after record_depth(true).
+  struct DepthSample {
+    double t = 0.0;
+    std::vector<lob::BookLevel> bids, asks;
+    struct Own {
+      Side side;
+      Price price;
+      Qty qty;  // still resting
+    };
+    std::vector<Own> own;
+  };
 
   explicit ArenaEngine(const ArenaConfig& cfg);
   ~ArenaEngine() override;
@@ -158,8 +187,12 @@ class ArenaEngine final : private sim::BookObserver {
   void start();
   void pause();
   /// Runs the clock by `sim_dt` simulated seconds when running (clamped to the
-  /// duration); ends the session with Completed at the duration.
+  /// duration); ends the session with Completed at the duration. Same as
+  /// advance_to(t() + sim_dt).
   void advance(double sim_dt, Outbox& out);
+  /// Runs the clock to session time T when running (clamped to [t(),
+  /// duration]); the replay driver, which needs the recorded times exactly.
+  void advance_to(double T, Outbox& out);
   /// One client message (text frame).
   void handle(std::string_view text, Outbox& out);
   /// Ends the session now: rejects actions still in flight, builds the report
@@ -186,6 +219,22 @@ class ArenaEngine final : private sim::BookObserver {
   const net::Json& report() const noexcept { return report_; }
   ArenaResult result() const;
   std::optional<EndReason> end_reason() const noexcept { return end_reason_; }
+
+  /// Messages handled before the end, oldest first (at most kMaxJournal).
+  const std::vector<JournalEntry>& journal() const noexcept { return journal_; }
+  /// False when more than kMaxJournal messages arrived: the journal is then
+  /// incomplete and the session cannot be replayed.
+  bool journal_complete() const noexcept { return !journal_overflow_; }
+  /// 64-bit FNV-1a fingerprint of the session's outcome: every recorded player
+  /// fill (time, side, price, quantity, liquidity), both accounts, the clock
+  /// and the end reason. Equal digests mean a replay matched the recording.
+  std::uint64_t digest() const;
+  /// Capture the book's top levels and the player's resting orders in every
+  /// 1-second sample (replays only; live sessions do not need it). Call it
+  /// before the clock first moves: the t = 0 sample taken at construction is
+  /// then captured from the unchanged book.
+  void record_depth(bool on);
+  const std::vector<DepthSample>& depth_samples() const noexcept { return depth_; }
 
   // Read-only views, mainly for tests.
   Qty position() const noexcept { return player_.position; }
@@ -244,13 +293,16 @@ class ArenaEngine final : private sim::BookObserver {
     int sign;
     double mid_pre;
     Qty qty;
+    std::size_t fill;  // index into fills_, or kNoFill
   };
+  static constexpr std::size_t kNoFill = static_cast<std::size_t>(-1);
   struct FillRecord {
     double t;
     Side side;
     Price price;
     Qty qty;
     bool maker;
+    double markout[3];  // ticks per lot at each horizon; NaN until the window completes
   };
   struct TapeEntry {
     double t;
@@ -339,6 +391,13 @@ class ArenaEngine final : private sim::BookObserver {
   double next_sample_ = 0.0;
   std::uint64_t sample_index_ = 0;
   std::vector<double> path_t_, path_mid_, path_fv_;
+  std::vector<double> path_pos_, path_pnl_, path_bot_pnl_;  // lots; currency
+  bool record_depth_ = false;
+  std::vector<DepthSample> depth_;
+
+  // journal of handled messages
+  std::vector<JournalEntry> journal_;
+  bool journal_overflow_ = false;
 
   // tape between ticks
   std::deque<TapeEntry> tape_;

@@ -392,7 +392,34 @@ with the trade list.
 * Replaying the ledger reproduces the holdings.
 * Rebalanced weights land inside the bands, and whole-share rounding never overdraws cash.
 
-### 6.4 Install and launch
+### 6.4 Arena history and replay
+
+**Job.** "Show me what happened in that session: where I got picked off, and what the book
+looked like when I traded."
+
+**Model.** Every Arena session whose clock ran is recorded when it ends, as event sourcing:
+the configuration (seed included), and each client message with the session time at which
+it was handled. Nothing else is stored. Because the engine's market depends only on the seed
+and the stamped messages, a replay rebuilds the session exactly. A 64-bit fingerprint of the
+outcome, covering fills, accounts, clock and end reason, proves it. A record made by a build
+whose market behaves differently is still replayed, but marked as not matching.
+
+**Interface.**
+* The lobby lists recent sessions; each leaderboard entry links to its replay.
+* The replay page has a scrubber with play at 1, 4 or 16 times speed.
+* The order book at every second shows the player's resting orders.
+* Mid and hidden fair value are charted with the fills, and the player's and the bot's P&L
+  beneath, with a shared cursor.
+* Each fill shows its 5-second markout; selecting a fill jumps to it.
+
+**Acceptance.**
+* Replays reproduce live sessions byte for byte in every scenario, with and without the bot,
+  whatever the clock chunking. Pauses, rejections and cancels are included.
+* A changed journal no longer verifies.
+* Records survive restarts and keep their order. The newest 100 are kept.
+* An hour-long session rebuilds in well under a second.
+
+### 6.5 Install and launch
 
 * `cmake --install` installs:
   * the executable;

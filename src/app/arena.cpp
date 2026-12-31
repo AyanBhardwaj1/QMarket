@@ -30,6 +30,7 @@ ArenaManager::ArenaManager(std::filesystem::path data_dir, ArenaOptions opt)
       board_path_(data_dir_ / "arena" / "leaderboard.json"),
       opt_(opt),
       board_(std::make_shared<ArenaLeaderboard>(board_path_)),
+      history_(std::make_shared<ArenaHistory>(data_dir_ / "arena" / "history", opt.history_max)),
       rng_(entropy()) {
   if (opt_.max_sessions == 0) opt_.max_sessions = 1;
   if (!(opt_.tick_hz > 0) || !std::isfinite(opt_.tick_hz)) opt_.tick_hz = 10.0;
@@ -132,7 +133,7 @@ std::string ArenaManager::new_id_locked() {
       c = kHex[x & 0xF];
       x >>= 4;
     }
-    if (sessions_.find(id) == sessions_.end()) return id;
+    if (sessions_.find(id) == sessions_.end() && !history_->contains(id)) return id;
   }
 }
 
@@ -198,8 +199,16 @@ std::shared_ptr<ArenaSession> ArenaManager::create(const Json& req) {
   // scenario) happens outside the lock; the slot is already reserved.
   std::shared_ptr<ArenaSession> session;
   try {
-    auto board = board_;
-    session = std::make_shared<ArenaSession>(id, cfg, [board](const ArenaResult& r) {
+    session = std::make_shared<ArenaSession>(id, cfg);
+    // Set after construction so that the callback can reach the engine for
+    // the record; nothing can end the session before it is published below.
+    session->set_end_callback([board = board_, history = history_, id, weak = std::weak_ptr<ArenaSession>(session)](
+                                  const ArenaResult& r) {
+      const std::string ended_at = iso8601_utc(std::chrono::system_clock::now());
+      bool recorded = false;
+      if (r.t > 0)
+        if (const auto s = weak.lock())
+          recorded = history->add(s->inspect([&](const ArenaEngine& e) { return make_arena_record(id, e, ended_at); }));
       if (!r.ranked()) return;
       LeaderboardEntry e;
       e.player = r.player;
@@ -207,8 +216,9 @@ std::shared_ptr<ArenaSession> ArenaManager::create(const Json& req) {
       e.pnl = r.pnl;
       e.fills = r.fills;
       e.markout_5s = r.markout_5s;
-      e.ended_at = iso8601_utc(std::chrono::system_clock::now());
+      e.ended_at = ended_at;
       e.seed = r.seed;
+      if (recorded) e.session = id;
       board->add(std::move(e));
     });
   } catch (...) {
@@ -266,6 +276,25 @@ void ArenaManager::register_routes(net::Router& r) {
     return net::HttpResponse::no_content();
   });
   r.get("/api/arena/leaderboard", [this](const net::HttpRequest&) { return net::HttpResponse::json(leaderboard_json()); });
+  r.get("/api/arena/history", [this](const net::HttpRequest&) {
+    Json list = Json::array();
+    for (auto& s : history_->list()) list.push_back(std::move(s));
+    return net::HttpResponse::json(Json::object({{"sessions", std::move(list)}}));
+  });
+  r.get("/api/arena/history/:id", [this](const net::HttpRequest& req) {
+    const auto rec = history_->load(req.param("id"));
+    if (!rec) throw ApiError::not_found("no such recorded session");
+    return net::HttpResponse::json(rec->summary_json());
+  });
+  r.get("/api/arena/history/:id/replay", [this](const net::HttpRequest& req) {
+    const auto rec = history_->load(req.param("id"));
+    if (!rec) throw ApiError::not_found("no such recorded session");
+    return net::HttpResponse::json(replay_arena_record(*rec));
+  });
+  r.del("/api/arena/history/:id", [this](const net::HttpRequest& req) {
+    if (!history_->remove(req.param("id"))) throw ApiError::not_found("no such recorded session");
+    return net::HttpResponse::no_content();
+  });
   r.ws("/ws/arena/:id",
        [this](const net::HttpRequest& req, std::shared_ptr<net::WsConnection> conn) -> std::shared_ptr<net::WsSession> {
          std::string id;

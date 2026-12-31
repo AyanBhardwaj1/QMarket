@@ -10,6 +10,7 @@ import {
 } from '../ui.js';
 import { lineChart, columnChart, resolveColors, niceScale } from '../charts.js';
 import * as F from '../fmt.js';
+import { historyCard, replayView } from './arena_replay.js';
 
 const SCENARIOS = [
   { id: 'calm', name: 'Calm', desc: 'Small moves and steady two-sided flow. A good first session.', vol: 1, jumps: 0, informed: 1 },
@@ -46,8 +47,9 @@ const sessionSettings = (id) => prefs.get(SESS_KEY, {})[id] || null;
 let active = null;
 
 export async function mount(page, ctx) {
-  const id = ctx.params[0];
-  if (id) active = trading(page, ctx, id);
+  const [id, sub] = ctx.params;
+  if (id === 'replay' && sub) active = replayView(page, ctx, sub);
+  else if (id) active = trading(page, ctx, id);
   else lobby(page, ctx);
 }
 export function unmount() {
@@ -121,6 +123,7 @@ function lobby(page, ctx) {
   const lb = card({ title: 'Leaderboard', sub: 'Best results on this computer, by profit.', body: [lbHost] });
   page.appendChild(h('div', { class: 'grid cols-lobby' }, form, how));
   page.appendChild(h('div', { class: 'section' }, lb));
+  page.appendChild(h('div', { class: 'section' }, historyCard(ctx)));
   replace(lbHost, loadingState('Loading results'));
   get('/api/arena/leaderboard', { signal: ctx.signal }).then((r) => {
     const rows = (r.entries || []).map((e, i) => ({ ...e, rank: i + 1 }));
@@ -142,6 +145,9 @@ function lobby(page, ctx) {
         startBtn.focus({ preventScroll: true });
         toast(`Seed ${x.seed} set. Start the session when ready.`, 'info');
       } })) },
+      { key: 'session', label: 'Replay', render: (x) => (x.session
+        ? h('a', { class: 'btn btn-compact', href: `#/arena/replay/${encodeURIComponent(x.session)}`, 'aria-label': `Replay the session of ${x.player}, ${F.signedMoney(x.pnl)}`, text: 'Replay' })
+        : h('span', { class: 'muted', text: F.NA })) },
     ], rows, { highlight: (x) => me && x.player === me, compact: true }));
   }).catch((e2) => { if (!isAbort(e2)) replace(lbHost, errorState(e2, null, 'The leaderboard could not be loaded')); });
 }
@@ -966,7 +972,8 @@ function trading(page, ctx, id) {
     wrap.appendChild(pageHead({
       title: 'Session report', sub: 'How your trading went, and what the hidden fair value was doing while you traded.', meta: metaBits,
       actions: [button('Play again', { kind: 'primary', iconName: 'play', onClick: () => again(false) }),
-        seed !== undefined && seed !== null ? button('Same market again', { iconName: 'refresh', onClick: () => again(true), title: 'Replay with the same seed' }) : null,
+        h('a', { class: 'btn', href: `#/arena/replay/${encodeURIComponent(id)}`, title: 'Watch the session again, second by second' }, icon('play'), h('span', { text: 'Watch the replay' })),
+        seed !== undefined && seed !== null ? button('Same market again', { iconName: 'refresh', onClick: () => again(true), title: 'A new session with the same seed' }) : null,
         h('a', { class: 'btn btn-ghost', href: '#/arena', text: 'Lobby' })].filter(Boolean),
     }));
     if (!report) { wrap.appendChild(card({ body: [emptyState({ title: 'No report for this session', message: 'The session ended before any report was produced.' })] })); return; }

@@ -371,8 +371,9 @@ Response (201):
 Ends the session and returns 204.
 
 ### `GET /api/arena/leaderboard`
-`{"entries": [{"player", "scenario", "pnl", "fills", "markout_5s", "ended_at", "seed"}]}`, the
-top 50 by P&L.
+`{"entries": [{"player", "scenario", "pnl", "fills", "markout_5s", "ended_at", "seed", "session"}]}`,
+the top 50 by P&L. `session` is the id of the session's record in the history (below), or
+null for entries written before recording existed.
 
 ### WebSocket `/ws/arena/:id`
 Text frames carrying one JSON object each. Prices are integer ticks: display price =
@@ -393,7 +394,7 @@ Server to client:
 * `{"type": "fill", "order_id", "client_id", "side": "buy|sell", "price", "qty", "liquidity": "maker|taker", "t"}`
 * `{"type": "cancelled", "order_id", "qty"}`
 * `{"type": "reject", "client_id", "reason": "position_limit|order_size|open_orders|bad_price|post_only_would_cross|unknown_order|session_ended|bad_request"}`
-* `{"type": "end", "report": {"pnl", "fills", "volume", "maker_share", "edge_ticks", "markouts": {"1": x, "5": x, "30": x}, "max_abs_position", "max_drawdown", "bot": {"pnl", "fills"} | null, "fair_value": {"t": [], "value": []}, "mid": {"t": [], "value": []}, "fills_list": [{"t", "side", "price", "qty", "liquidity"}], "insights": ["..."]}}`
+* `{"type": "end", "report": {"pnl", "fills", "volume", "maker_share", "edge_ticks", "markouts": {"1": x, "5": x, "30": x}, "max_abs_position", "max_drawdown", "bot": {"pnl", "fills"} | null, "fair_value": {"t": [], "value": []}, "mid": {"t": [], "value": []}, "account_path": {"t": [], "position": [], "pnl": [], "bot_pnl": [] | null}, "fills_list": [{"t", "side", "price", "qty", "liquidity", "markout_5s"}], "insights": ["..."]}}`
 
   Markouts are average signed mid moves in ticks per lot, positive in the player's favour.
 
@@ -428,5 +429,57 @@ Session rules:
   is closed with code 4000.
 * **Leaderboard.** Only sessions that ran to completion or were ended by the player, with at
   least one fill, are ranked.
-* **Report.** Values with no data are 0; `bot` is null when the bot is off. `fair_value` and
-  `mid` are sampled every simulated second.
+* **Report.**
+  * Values with no data are 0; `bot` is null when the bot is off.
+  * `fair_value`, `mid` and `account_path` are sampled every simulated second. Position is
+    in lots and P&L in currency.
+  * A fill's `markout_5s` is the mid move in ticks per lot, in the player's favour, from just
+    before the fill to five seconds later. It is null when the session ended first.
+
+### History and replay
+
+When a session whose clock ran ends, for any reason, its record is written to
+`<data_dir>/arena/history/<id>.json`. The 100 most recent records are kept. A record holds:
+* the configuration (scenario, seed, length, bot, player);
+* every client message handled before the end, with the session time at which it was handled;
+* the end time and reason;
+* the headline result;
+* a 64-bit FNV-1a fingerprint of the outcome: the player's fills, both accounts, the clock and
+  the end reason.
+
+The engine's market depends only on the seed and these stamped messages, so the session can
+be rebuilt exactly. The replay starts a fresh engine and advances it to each message's time.
+It applies the message, except pause, resume and speed controls, which move no simulated
+time. It then runs to the recorded end time and compares the fingerprints.
+
+#### `GET /api/arena/history`
+`{"sessions": [{"id", "ended_at", "player", "scenario", "seed", "duration_s", "bot", "end_t",
+"reason": "completed|player|deleted|abandoned|shutdown", "ranked", "pnl", "fills",
+"markout_5s", "bot_pnl" | null, "actions", "replayable", "desk_version"}]}`, newest first.
+`actions` counts the recorded messages. `replayable` is false when more than 20,000 arrived,
+because the journal is then incomplete.
+
+#### `GET /api/arena/history/:id`
+One entry of the list (404 when unknown).
+
+#### `GET /api/arena/history/:id/replay`
+```json
+{"id": "3f9c2a7be104", "verified": true, "digest": "8689efbfb0e8ce49",
+ "recorded_digest": "8689efbfb0e8ce49", "recorded_with": "0.1.0", "replayed_with": "0.1.0",
+ "config": {"scenario", "seed", "duration_s", "tick_size", "...", "bot", "player"},
+ "ended_at": "2026-12-31T12:04:41Z", "end": {"t": 60, "reason": "completed"},
+ "actions": {"recorded": 13, "applied": 13}, "compute_ms": 3.1,
+ "report": {"...": "the end report"},
+ "depth": {"t": [0, 1, "..."], "bids": [[[price, qty], "..."], "..."],
+           "asks": [["..."]], "own": [[["buy", price, qty], "..."], "..."]}}
+```
+* `verified` is true when the replay's fingerprint equals the recorded one. If not, the record
+  was made by a build whose market behaves differently, and the replay shows what the same
+  orders do in this build.
+* `depth` holds the top five levels of each side and the player's resting orders at every
+  1-second sample, aligned with `report.mid.t`.
+* An incomplete journal gives 409. A 300-second session with 430 actions rebuilds in about
+  15 ms; an hour with 5,100 actions in about 165 ms (731 KB of JSON).
+
+#### `DELETE /api/arena/history/:id`
+Forgets the record and returns 204. Leaderboard entries stay.

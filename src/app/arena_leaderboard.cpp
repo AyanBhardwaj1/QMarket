@@ -22,7 +22,8 @@ Json LeaderboardEntry::to_json() const {
                        {"fills", fills},
                        {"markout_5s", markout_5s},
                        {"ended_at", ended_at},
-                       {"seed", static_cast<double>(seed)}});
+                       {"seed", static_cast<double>(seed)},
+                       {"session", session.empty() ? Json() : Json(session)}});
 }
 
 std::string sanitize_player_name(std::string_view raw) {
@@ -71,7 +72,8 @@ bool parse_entry(const Json& j, LeaderboardEntry& e) {
     e.ended_at = j.string_or("ended_at", "");
     const std::int64_t seed = j.int_or("seed", 0);
     e.seed = seed > 0 ? static_cast<std::uint64_t>(seed) : 0;
-    return std::isfinite(e.pnl) && e.scenario.size() <= 16 && e.ended_at.size() <= 32;
+    e.session = j.string_or("session", "");
+    return std::isfinite(e.pnl) && e.scenario.size() <= 16 && e.ended_at.size() <= 32 && e.session.size() <= 64;
   } catch (const std::exception&) {
     return false;
   }

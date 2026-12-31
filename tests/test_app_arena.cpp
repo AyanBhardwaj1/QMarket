@@ -948,8 +948,12 @@ TEST_CASE("app/arena/leaderboard persists across managers") {
     CHECK(Json::parse(call(router, "GET", "/api/arena/leaderboard").body)["entries"].size() == 1);
   }
   CHECK(std::filesystem::exists(dir / "arena" / "leaderboard.json"));
+  // No temporary files left behind: the board, and the history folder holding
+  // one <id>.json per recorded session.
   for (const auto& f : std::filesystem::directory_iterator(dir / "arena"))
-    CHECK(f.path().filename() == "leaderboard.json");  // no temporary files left behind
+    CHECK((f.path().filename() == "leaderboard.json" || (f.path().filename() == "history" && f.is_directory())));
+  for (const auto& f : std::filesystem::directory_iterator(dir / "arena" / "history"))
+    CHECK(f.path().extension() == ".json");
   {
     ArenaManager m(dir, opt);
     net::Router router;

@@ -270,6 +270,7 @@ int run_check(std::uint16_t port, bool have_ui) {
        R"({"side":"sell","shares":200000,"price":50,"adv":2000000,"daily_vol":0.02,"spread_bps":5,"days":2,"periods":20,"risk_aversion":1e-6})"},
       {"arena", "POST", "/api/arena/sessions", R"({"scenario":"normal","duration_s":60,"seed":7})"},
       {"leaderboard", "GET", "/api/arena/leaderboard", {}},
+      {"arena history", "GET", "/api/arena/history", {}},
   };
   int failures = 0;
   for (const auto& p : probes) {

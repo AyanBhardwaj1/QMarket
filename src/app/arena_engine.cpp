@@ -1,8 +1,10 @@
 #include "qm/app/arena_engine.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -24,6 +26,20 @@ double r3(double x) { return round_to(x, 1000.0); }
 double r4(double x) { return round_to(x, 10000.0); }
 
 const char* side_name(Side s) noexcept { return s == Side::Buy ? "buy" : "sell"; }
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// 64-bit FNV-1a (Fowler, Noll and Vo).
+struct Fnv1a {
+  std::uint64_t h = 0xcbf29ce484222325ULL;
+  void bytes(const void* p, std::size_t n) {
+    const auto* c = static_cast<const unsigned char*>(p);
+    for (std::size_t i = 0; i < n; ++i) h = (h ^ c[i]) * 0x100000001b3ULL;
+  }
+  void u64(std::uint64_t x) { bytes(&x, sizeof x); }
+  void i64(std::int64_t x) { u64(static_cast<std::uint64_t>(x)); }
+  void f64(double x) { u64(std::bit_cast<std::uint64_t>(x)); }
+};
 
 }  // namespace
 
@@ -151,6 +167,7 @@ double ArenaEngine::bot_pnl() const { return bot_acct_.value(mark_mid()) * scale
 ArenaResult ArenaEngine::result() const {
   ArenaResult r;
   r.player = cfg_.player;
+  r.t = t_;
   r.scenario = cfg_.scenario;
   r.seed = cfg_.seed;
   r.pnl = r2(pnl());
@@ -198,10 +215,15 @@ void ArenaEngine::pause() {
 }
 
 void ArenaEngine::advance(double sim_dt, Outbox& out) {
-  if (state_ != ArenaState::Running || !sim_) return;
   if (!(sim_dt > 0)) sim_dt = 0.0;  // also maps NaN to 0
+  advance_to(t_ + sim_dt, out);
+}
+
+void ArenaEngine::advance_to(double T, Outbox& out) {
+  if (state_ != ArenaState::Running || !sim_) return;
+  if (!(T > t_)) T = t_;  // also maps NaN to the current time
   event_out_ = &out;
-  const double target = std::min(cfg_.duration_s, t_ + sim_dt);
+  const double target = std::min(cfg_.duration_s, T);
   run_until(target, out);
   t_ = target;
   if (t_ >= cfg_.duration_s - kTimeEps) {
@@ -346,6 +368,8 @@ void ArenaEngine::handle(std::string_view text, Outbox& out) {
   if (!type || !type->is_string()) return reject(client_id, "bad_request", out);
   const std::string& ty = type->as_string();
   if (state_ == ArenaState::Ended) return reject(client_id, "session_ended", out);
+  if (journal_.size() < kMaxJournal) journal_.push_back({t_, std::string(text)});
+  else journal_overflow_ = true;
   // Requests pile up while the clock is paused; bound what can be in flight.
   if (ty != "control" && player_actions_ >= kMaxPendingActions) return reject(client_id, "bad_request", out);
   try {
@@ -483,6 +507,7 @@ void ArenaEngine::run_until(double T, Outbox& out) {
           const PendingMarkout& pm = q.front();
           pm.account->markout_sum[h] += pm.sign * (mid - pm.mid_pre) * static_cast<double>(pm.qty);
           pm.account->markout_qty[h] += static_cast<double>(pm.qty);
+          if (pm.fill != kNoFill) fills_[pm.fill].markout[h] = pm.sign * (mid - pm.mid_pre);
           q.pop_front();
         }
       }
@@ -526,9 +551,58 @@ void ArenaEngine::after_event() {
 }
 
 void ArenaEngine::sample(double t) {
+  const double mid = mark_mid();
   path_t_.push_back(r3(t));
-  path_mid_.push_back(mark_mid());
+  path_mid_.push_back(mid);
   path_fv_.push_back(r4(sim_ ? sim_->fundamental() : (path_fv_.empty() ? 0.0 : path_fv_.back())));
+  path_pos_.push_back(static_cast<double>(player_.position));
+  path_pnl_.push_back(r2(player_.value(mid) * scale()));
+  if (cfg_.bot) path_bot_pnl_.push_back(r2(bot_acct_.value(mid) * scale()));
+  if (record_depth_ && sim_) {
+    const auto snap = lob::capture(sim_->book(), t);
+    DepthSample d;
+    d.t = r3(t);
+    d.bids.assign(snap.bids.begin(), snap.bids.begin() + snap.n_bids);
+    d.asks.assign(snap.asks.begin(), snap.asks.begin() + snap.n_asks);
+    for (const auto& [id, o] : orders_)
+      if (o.live) d.own.push_back({o.side, o.price, o.qty - o.filled});
+    depth_.push_back(std::move(d));
+  }
+}
+
+void ArenaEngine::record_depth(bool on) {
+  record_depth_ = on;
+  if (!on || !sim_ || t_ > 0.0 || depth_.size() >= path_t_.size()) return;
+  const auto snap = lob::capture(sim_->book(), 0.0);
+  DepthSample d;
+  d.bids.assign(snap.bids.begin(), snap.bids.begin() + snap.n_bids);
+  d.asks.assign(snap.asks.begin(), snap.asks.begin() + snap.n_asks);
+  while (depth_.size() < path_t_.size()) {
+    d.t = path_t_[depth_.size()];
+    depth_.push_back(d);
+  }
+}
+
+std::uint64_t ArenaEngine::digest() const {
+  Fnv1a f;
+  for (const FillRecord& r : fills_) {
+    f.f64(r.t);
+    f.u64(r.side == Side::Buy ? 1 : 2);
+    f.i64(r.price);
+    f.i64(r.qty);
+    f.u64(r.maker ? 1 : 0);
+  }
+  f.u64(fills_dropped_);
+  for (const Account* a : {&player_, &bot_acct_}) {
+    f.i64(a->position);
+    f.f64(a->cash);
+    f.i64(a->volume);
+    f.u64(a->fills);
+    f.f64(a->edge);
+  }
+  f.f64(t_);
+  f.u64(end_reason_ ? 1 + static_cast<std::uint64_t>(*end_reason_) : 0);
+  return f.h;
 }
 
 void ArenaEngine::bot_decide(double t) {
@@ -659,11 +733,17 @@ void ArenaEngine::record_fill(Account& acc, Side side, Price price, Qty qty, boo
   ++acc.fills;
   acc.edge += sg * (pre_mid_ - static_cast<double>(price)) * q;
   acc.max_abs_position = std::max<Qty>(acc.max_abs_position, std::llabs(acc.position));
-  for (std::size_t h = 0; h < 3; ++h) markouts_[h].push_back({event_t_ + kMarkoutHorizons[h], &acc, sg, pre_mid_, qty});
+  std::size_t index = kNoFill;
   if (&acc == &player_) {
-    if (fills_.size() < kMaxFillRecords) fills_.push_back({event_t_, side, price, qty, maker});
-    else ++fills_dropped_;
+    if (fills_.size() < kMaxFillRecords) {
+      index = fills_.size();
+      fills_.push_back({event_t_, side, price, qty, maker, {kNaN, kNaN, kNaN}});
+    } else {
+      ++fills_dropped_;
+    }
   }
+  for (std::size_t h = 0; h < 3; ++h)
+    markouts_[h].push_back({event_t_ + kMarkoutHorizons[h], &acc, sg, pre_mid_, qty, index});
 }
 
 void ArenaEngine::on_trade(const lob::Trade& tr) {

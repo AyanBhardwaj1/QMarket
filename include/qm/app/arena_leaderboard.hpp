@@ -27,6 +27,7 @@ struct LeaderboardEntry {
   double markout_5s = 0.0;
   std::string ended_at;  // ISO-8601 UTC, e.g. 2026-12-31T23:59:59Z
   std::uint64_t seed = 0;
+  std::string session;  // id of the recorded session (arena_history.hpp); empty for older entries
 
   net::Json to_json() const;
 };

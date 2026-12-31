@@ -6,6 +6,10 @@
 //   GET    /api/arena/sessions/:id   {"id", "state", "t", "report"}
 //   DELETE /api/arena/sessions/:id   ends the session (204); kept until reaped
 //   GET    /api/arena/leaderboard    top 50 ranked sessions by P&L
+//   GET    /api/arena/history        recorded sessions, newest first
+//   GET    /api/arena/history/:id    one record's summary
+//   GET    /api/arena/history/:id/replay   the session rebuilt from its record
+//   DELETE /api/arena/history/:id    forgets a record (204)
 //   WS     /ws/arena/:id             attach; `hello` is sent at once
 //
 // Validation. Wrong JSON types are 400 (the message names the field); a
@@ -31,6 +35,10 @@
 // `control: end`, is ranked if it has at least one fill. Results are written
 // to data_dir/arena/leaderboard.json.
 //
+// History. Every session whose clock ran is recorded when it ends, ranked or
+// not, in data_dir/arena/history (arena_history.hpp): its configuration and
+// stamped messages, from which the replay rebuilds it exactly.
+//
 // Lifetime. Routes capture the manager: it must outlive the server that
 // dispatches to them. shutdown() (also run by the destructor) stops and
 // joins the scheduler, ends every session (their connections receive the
@@ -48,6 +56,7 @@
 #include <string_view>
 #include <thread>
 
+#include "qm/app/arena_history.hpp"
 #include "qm/app/arena_leaderboard.hpp"
 #include "qm/app/arena_session.hpp"
 #include "qm/core/rng.hpp"
@@ -61,6 +70,7 @@ struct ArenaOptions {
   double idle_reap_s = 120.0;
   double ended_reap_s = 600.0;
   bool background_threads = true;
+  std::size_t history_max = 100;  // recorded sessions kept
 };
 
 class ArenaManager {
@@ -85,6 +95,7 @@ class ArenaManager {
   /// DELETE semantics: ends the session; false if the id is unknown.
   bool end_session(std::string_view id);
   net::Json leaderboard_json() const;
+  const ArenaHistory& history() const noexcept { return *history_; }
   /// Sessions that have not ended.
   std::size_t active_sessions() const;
   std::size_t session_count() const;
@@ -106,6 +117,7 @@ class ArenaManager {
   std::filesystem::path board_path_;
   ArenaOptions opt_;
   std::shared_ptr<ArenaLeaderboard> board_;
+  std::shared_ptr<ArenaHistory> history_;
 
   mutable std::mutex mu_;  // sessions_, reserved_, rng_, stopped_
   std::map<std::string, std::shared_ptr<ArenaSession>, std::less<>> sessions_;
