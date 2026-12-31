@@ -17,6 +17,11 @@
 //     arbitraged by informed traders whose intensity grows with |F - mid|;
 //     they send IOC limits capped at F. This injects genuine adverse
 //     selection, so microstructure signals carry real predictive content.
+//  5. News (optional): compound-Poisson jumps in F at rate jump_rate, of
+//     uniform size in [jump_min, jump_max] ticks and random sign, drawn from
+//     a dedicated random stream. The book learns about a jump only through
+//     the informed flow it triggers. With jump_rate = 0 (the default) no
+//     jump clock exists and the event stream is unchanged.
 //
 // The simulator is a pure event source: a backtester interleaves its own
 // latency-delayed strategy orders with step() calls on the same book.
@@ -31,7 +36,7 @@
 
 namespace qm::sim {
 
-enum class FlowEvent : std::uint8_t { MarketBuy, MarketSell, LimitBuy, LimitSell, Cancel, Informed, None };
+enum class FlowEvent : std::uint8_t { MarketBuy, MarketSell, LimitBuy, LimitSell, Cancel, Informed, None, Jump };
 
 struct MarketSimConfig {
   Price initial_mid = 10000;        // ticks
@@ -55,6 +60,10 @@ struct MarketSimConfig {
   double informed_intensity = 3.0;  // orders / sec per tick of mispricing beyond threshold
   double informed_threshold = 0.5;  // ticks
   double informed_size_mean = 4.0;
+
+  double jump_rate = 0.0;           // fundamental jumps / second (0 = none)
+  double jump_min = 3.0;            // jump size range, ticks (sign is random)
+  double jump_max = 8.0;
 
   int initial_levels = 15;
   Qty initial_level_qty = 12;
@@ -103,6 +112,8 @@ class MarketSimulator {
   double now() const noexcept { return now_; }
   Timestamp now_ns() const noexcept { return static_cast<Timestamp>(now_ * 1e9); }
   double fundamental() const noexcept { return fundamental_; }
+  /// Signed size of the most recent fundamental jump (0 before the first).
+  double last_jump() const noexcept { return last_jump_; }
   const MarketSimConfig& config() const noexcept { return cfg_; }
   Book& book() noexcept { return book_; }
   const Book& book() const noexcept { return book_; }
@@ -111,7 +122,7 @@ class MarketSimulator {
   OrderId next_background_id() const noexcept { return next_id_; }
 
   struct Counters {
-    std::uint64_t events[7] = {};
+    std::uint64_t events[8] = {};  // indexed by FlowEvent
     std::uint64_t trades = 0;
     Qty volume = 0;
   };
@@ -132,6 +143,7 @@ class MarketSimulator {
   Book book_;
   HawkesProcess hawkes_;
   Rng rng_;
+  Rng jump_rng_;  // separate stream: enabling jumps leaves rng_ draws in place
   BookObserver* observer_ = nullptr;
   std::vector<OrderId> live_;  // background resting ids (may contain dead ids)
   OrderId next_id_ = 1;
@@ -140,6 +152,8 @@ class MarketSimulator {
   double fundamental_t_ = 0.0;
   double next_cancel_ = std::numeric_limits<double>::infinity();
   double next_informed_ = std::numeric_limits<double>::infinity();
+  double next_jump_ = std::numeric_limits<double>::infinity();
+  double last_jump_ = 0.0;
   Counters counters_;
 };
 

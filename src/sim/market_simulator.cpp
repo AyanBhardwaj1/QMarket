@@ -36,7 +36,8 @@ MarketSimulator::MarketSimulator(const MarketSimConfig& cfg)
                             cfg.max_orders, true},
             &hook_),
       hawkes_(cfg.flow, cfg.seed ^ 0xA5A5A5A5DEADBEEFULL),
-      rng_(cfg.seed) {
+      rng_(cfg.seed),
+      jump_rng_(cfg.seed ^ 0x6A09E667F3BCC909ULL) {
   hook_.sim = this;
   fundamental_ = static_cast<double>(cfg_.initial_mid);
   for (int l = 1; l <= cfg_.initial_levels; ++l) {
@@ -44,6 +45,7 @@ MarketSimulator::MarketSimulator(const MarketSimConfig& cfg)
     place_limit(Side::Sell, cfg_.initial_mid + l, cfg_.initial_level_qty);
   }
   rearm(0.0);
+  if (cfg_.jump_rate > 0) next_jump_ = jump_rng_.exponential(cfg_.jump_rate);
 }
 
 void MarketSimulator::handle_trade(const lob::Trade& t) {
@@ -79,7 +81,7 @@ void MarketSimulator::on_external_event(double t) {
 }
 
 double MarketSimulator::peek_next_time() {
-  return std::min({hawkes_.peek().t, next_cancel_, next_informed_});
+  return std::min({hawkes_.peek().t, next_cancel_, next_informed_, next_jump_});
 }
 
 Qty MarketSimulator::draw_size(double mean, double sigma) {
@@ -112,7 +114,7 @@ void MarketSimulator::place_limit(Side s, Price p, Qty q) {
 
 FlowEvent MarketSimulator::step() {
   const double th = hawkes_.peek().t;
-  const double t = std::min({th, next_cancel_, next_informed_});
+  const double t = std::min({th, next_cancel_, next_informed_, next_jump_});
   now_ = t;
   evolve_fundamental(t);
   FlowEvent ev = FlowEvent::None;
@@ -137,6 +139,14 @@ FlowEvent MarketSimulator::step() {
     limit = std::clamp(limit, book_.min_price(), book_.max_price());
     book_.submit({next_id_++, s, lob::OrderType::IOC, limit, draw_size(cfg_.informed_size_mean, 0.5), 0,
                   now_ns()});
+  } else if (t == next_jump_) {
+    // News: the efficient price gaps; the book only learns of it through the
+    // informed flow re-armed below at the new mispricing.
+    ev = FlowEvent::Jump;
+    const double size = jump_rng_.uniform(cfg_.jump_min, cfg_.jump_max);
+    last_jump_ = jump_rng_.uniform() < 0.5 ? -size : size;
+    fundamental_ += last_jump_;
+    next_jump_ = t + jump_rng_.exponential(cfg_.jump_rate);
   } else {
     const HawkesEvent e = hawkes_.next();
     switch (e.type) {
@@ -151,14 +161,18 @@ FlowEvent MarketSimulator::step() {
                       draw_size(cfg_.market_size_mean, cfg_.market_size_sigma), 0, now_ns()});
         break;
       case 2:
-        ev = FlowEvent::LimitBuy;
-        place_limit(Side::Buy, draw_limit_price(Side::Buy), draw_size(cfg_.limit_size_mean, cfg_.limit_size_sigma));
+      default: {
+        // The size is drawn before the price, in separate statements: the
+        // order of evaluation of function arguments is unspecified, and
+        // leaving both draws in one call made the event stream differ
+        // between compilers for the same seed.
+        const Side s = e.type == 2 ? Side::Buy : Side::Sell;
+        ev = e.type == 2 ? FlowEvent::LimitBuy : FlowEvent::LimitSell;
+        const Qty q = draw_size(cfg_.limit_size_mean, cfg_.limit_size_sigma);
+        const Price p = draw_limit_price(s);
+        place_limit(s, p, q);
         break;
-      default:
-        ev = FlowEvent::LimitSell;
-        place_limit(Side::Sell, draw_limit_price(Side::Sell),
-                    draw_size(cfg_.limit_size_mean, cfg_.limit_size_sigma));
-        break;
+      }
     }
   }
   ++counters_.events[static_cast<int>(ev)];
