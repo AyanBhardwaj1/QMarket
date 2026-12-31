@@ -57,6 +57,8 @@ const net::Json* object_field(const net::Json& obj, std::string_view key, std::s
 std::string_view trim(std::string_view s) noexcept;
 /// ASCII lower case.
 std::string lower(std::string_view s);
+/// x with thousands separators and the given decimals, for prose: 1,234,567.
+std::string grouped(double x, int decimals = 0);
 
 // ---------------------------------------------------------------------------
 // Output

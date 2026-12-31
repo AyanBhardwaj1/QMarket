@@ -203,7 +203,8 @@ Json optimize_report(const Json& req, const Workspace& ws) {
   std::vector<std::string> syms;
   for (std::size_t i : assets) syms.push_back(ds.assets[i].symbol);
   Json notes = Json::array();
-  if (L < lookback) notes.push_back("lookback_days exceeds the history; " + std::to_string(L) + " days are used");
+  if (L < lookback)
+    notes.push_back("The estimation window is longer than the history; all " + std::to_string(L) + " days are used.");
 
   auto window = [&](std::size_t end) {  // returns rows [end - L, end)
     Matrix X(L, N);
@@ -257,8 +258,8 @@ Json optimize_report(const Json& req, const Workspace& ws) {
       }
     });
   } else {
-    notes.push_back("The history is too short for a walk-forward backtest with lookback_days = " + std::to_string(L) +
-                    "; backtests are omitted.");
+    notes.push_back("The history is too short for a walk-forward backtest with a " + std::to_string(L) +
+                    "-day estimation window, so backtests are omitted.");
   }
 
   // --- the portfolio to trade from ------------------------------------------
@@ -376,8 +377,9 @@ Json optimize_report(const Json& req, const Workspace& ws) {
                     " bp per unit traded.");
   if (cap < 1.0)
     notes.push_back(
-        "max_weight caps the long-only methods; minimum variance (long-only) solves the capped problem "
-        "exactly, the others are capped with the excess redistributed pro rata.");
+        "The largest-weight limit applies to the long-only methods. Minimum variance (long-only) solves the "
+        "capped problem exactly; the others are capped and the excess is spread over the other assets in "
+        "proportion.");
   for (const MethodInfo* m : methods)
     if (m->method == Method::min_variance)
       notes.push_back(
@@ -389,7 +391,7 @@ Json optimize_report(const Json& req, const Workspace& ws) {
       outside = outside || (current.shares[a] > 0 && std::find(assets.begin(), assets.end(), a) == assets.end());
     if (outside) notes.push_back("Holdings outside the optimised symbols are sold in the trade lists.");
     if (!invest_cash && current.cash > 0 && held_value > 0)
-      notes.push_back("Cash is left as is; set invest_cash to true to invest it as well.");
+      notes.push_back("Cash is left as it is: the trades rebalance only the invested part of the portfolio.");
   }
   if (!trade_value) notes.push_back("No current portfolio or value was given, so no trades are listed.");
 

@@ -1,4 +1,5 @@
 #include "qm/app/execution_service.hpp"
+#include "qm/app/service_util.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,11 +28,7 @@ std::string pct(double x) {
   return buf;
 }
 
-std::string money(double x) {
-  char buf[48];
-  std::snprintf(buf, sizeof buf, "%.0f", x);
-  return buf;
-}
+std::string money(double x) { return svc::grouped(x); }
 
 std::string bps(double x) {
   char buf[48];
@@ -170,12 +167,12 @@ ExecutionPlan plan_execution(const ExecutionRequest& req) {
   const auto& ip = plan.params;
   if (ip.eta_calibrated && ip.gamma_calibrated) {
     plan.notes.push_back(
-        "Impact calibrated from the spread and ADV with the Almgren-Chriss (2000) rules of thumb: epsilon is half "
-        "the spread, gamma = spread / (10% of ADV), eta = spread / (1% of ADV).");
+        "Impact is calibrated from the spread and average daily volume with the Almgren-Chriss (2000) rules of "
+        "thumb: ε is half the spread, γ = spread / (10% of ADV) and η = spread / (1% of ADV).");
   } else {
-    plan.notes.push_back(std::string("Impact: eta ") + (ip.eta_calibrated ? "calibrated from the spread and ADV" : "as given") +
-                         ", gamma " + (ip.gamma_calibrated ? "calibrated from the spread and ADV" : "as given") +
-                         "; epsilon is half the spread.");
+    plan.notes.push_back(std::string("Impact: η ") + (ip.eta_calibrated ? "calibrated from the spread and ADV" : "as given") +
+                         ", γ " + (ip.gamma_calibrated ? "calibrated from the spread and ADV" : "as given") +
+                         "; ε is half the spread.");
   }
   plan.notes.push_back("The order is " + pct(req.shares / req.adv) + " of ADV, " +
                        pct(req.shares / (req.adv * req.days)) + " of the volume expected over the horizon.");

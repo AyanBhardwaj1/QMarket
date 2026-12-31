@@ -229,7 +229,8 @@ Json risk_report(const Json& req, const Workspace& ws) {
   const std::size_t available = ds.n_obs() - 1;
   std::size_t n = lookback == 0 ? available : std::min<std::size_t>(static_cast<std::size_t>(lookback), available);
   if (lookback > 0 && static_cast<std::size_t>(lookback) > available)
-    notes.push_back("lookback_days exceeds the history; all " + std::to_string(available) + " daily returns are used");
+    notes.push_back("The history requested is longer than the data; all " + std::to_string(available) +
+                    " daily returns are used.");
   if (n < 50)
     svc::value_error("dataset",
                      "risk analysis needs at least 51 prices; this dataset has " + std::to_string(ds.n_obs()));
@@ -457,7 +458,7 @@ Json risk_report(const Json& req, const Workspace& ws) {
                                                          : " (no model passes; this one comes closest)."));
   } else {
     notes.push_back("The VaR backtests need at least " + std::to_string(kBacktestWindow + kMinBacktestDays) +
-                    " daily returns; increase lookback_days to run them.");
+                    " daily returns; choose a longer history to run them.");
   }
   if (const double dd = ps.max_drawdown; dd > 0.0)
     notes.push_back("The worst peak-to-trough fall over the window was " + pct_text(dd) + ".");

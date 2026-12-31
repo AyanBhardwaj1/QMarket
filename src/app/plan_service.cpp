@@ -315,9 +315,8 @@ Json plan_report(const Json& req, const Workspace& ws) {
 
   if (fee_bps > 0) {
     char buf[160];
-    std::snprintf(buf, sizeof buf, "Fees of %.2f%% a year cost about %.0f of median final wealth.", fee_bps / 100.0,
-                  median_final0 - median_final);
-    notes.push_back(std::string(buf));
+    std::snprintf(buf, sizeof buf, "Fees of %.2f%% a year cost about ", fee_bps / 100.0);
+    notes.push_back(std::string(buf) + svc::grouped(median_final0 - median_final) + " of median final wealth.");
   }
   if (has_withdrawal)
     notes.push_back(
@@ -325,9 +324,9 @@ Json plan_report(const Json& req, const Workspace& ws) {
         (w_real ? " and rise with inflation (amounts are in today's money)." : " and stay fixed in nominal terms."));
   notes.push_back("Each percentile line is a cross-section of the paths at that date; no single path follows it.");
   if (target)
-    notes.push_back(
-        "target_probability compares nominal final wealth with the target; target_probability_real "
-        "compares it in today's money.");
+    notes.push_back("The chance of reaching the target counts final wealth in future money. Counted in today's money "
+                    "it is " + svc::grouped(100.0 * static_cast<double>(hit_real) / static_cast<double>(paths), 1) +
+                    "%.");
 
   Json out = Json::object();
   out["months"] = std::move(months_json);
