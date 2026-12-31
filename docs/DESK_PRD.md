@@ -235,3 +235,103 @@ see exactly what was computed.
 ```
 
 The API contract is in [DESK_API.md](DESK_API.md).
+
+## 6. Phase 2
+
+Phase 1 answers questions about a portfolio as it stands. Phase 2 adds two research tools that
+answer questions about time and about luck, and makes the Desk install and launch like any
+other desktop program.
+
+### 6.1 Strategy lab
+
+**Job.** "I found a trading rule that worked. Did it work, or did I pick the best of many
+tries?"
+
+**Rules**, run on a dataset's daily closes. The position is decided at the close of day t and
+earns the return of day t + 1; costs are charged on every change of weight.
+
+| Rule | Parameters | Source |
+|---|---|---|
+| Time-series momentum | lookback L, volatility target, leverage cap | Moskowitz, Ooi & Pedersen (2012) |
+| Moving-average crossover | fast window, slow window | Brock, Lakonishok & LeBaron (1992) |
+| Cross-sectional momentum | formation L, skip S, top fraction, long-only or long-short, rebalance period | Jegadeesh & Titman (1993) |
+| Short-term reversal | formation L, top fraction, rebalance period | Lehmann (1990); Lo & MacKinlay (1990) |
+| Volatility targeting of a portfolio | EWMA half-life, volatility target, leverage cap | Moreira & Muir (2017) |
+
+A run takes one rule and a parameter grid of up to 200 configurations. It reports each
+configuration's performance and the following overfitting diagnostics:
+
+* **Probability of backtest overfitting** by combinatorially symmetric cross-validation
+  (CSCV; Bailey, Borwein, López de Prado & Zhu 2017). The T × N matrix of daily returns, for T
+  days and N configurations, is cut into S equal blocks (S = 16 by default, even, at most 20).
+  For each of the C(S, S/2) ways to choose half the blocks as the in-sample set:
+  * the configuration with the best in-sample Sharpe ratio is found;
+  * its out-of-sample rank among the N gives ω, and λ = logit(ω).
+
+  PBO is the share of splits with λ ≤ 0. The run also reports the distribution of λ, the
+  slope of out-of-sample against in-sample Sharpe (performance degradation), and the
+  probability that the in-sample winner loses money out of sample.
+* **Deflated Sharpe ratio** of the best configuration, with N trials and the observed
+  variance of the trial Sharpe ratios.
+* **Benchmark.** Equal-weight buy-and-hold of the same symbols over the same days.
+
+**Interface.** A rule picker with presets and grid editors. Results show:
+* a heat map of Sharpe over two parameters;
+* the equity of the best, the median and the benchmark configuration;
+* the λ histogram;
+* the degradation scatter;
+* a verdict in words, for example "In 71% of splits, the configuration that looked best
+  in-sample was below the median out of sample: this result is probably overfit."
+
+**Acceptance.**
+* With 50 pure-noise configurations, PBO is between 0.3 and 0.7.
+* With one configuration that has real drift among 49 of noise, PBO is below 0.1.
+* CSCV matches a brute-force computation on small S.
+* No rule looks ahead: changing future prices never changes past positions.
+
+### 6.2 Market regimes
+
+**Job.** "Is the market calm or turbulent right now? How long do such spells last, and what
+does each one mean for my risk?"
+
+**Model.** A Gaussian hidden Markov model on daily log returns of a portfolio or a single
+symbol (Hamilton 1989), with K = 1, 2 or 3 states chosen by BIC.
+* **Fitting.** Baum–Welch EM with the scaled forward–backward recursions (Rabiner 1989),
+  several starts from quantile-based and random initial values, and a variance floor. States
+  are ordered by volatility.
+* **Outputs:**
+  * state means and volatilities, annualised;
+  * the transition matrix and the stationary distribution;
+  * expected durations 1 / (1 − pᵢᵢ);
+  * smoothed state probabilities and the Viterbi path;
+  * filtered probabilities for the last day, using no future data;
+  * the next-day predicted state distribution;
+  * a next-day 99% VaR from the resulting Gaussian mixture.
+
+**Interface.**
+* Prices shaded by the Viterbi regime, with smoothed probabilities stacked beneath.
+* A card per state: volatility, return, typical duration and share of time.
+* The transition matrix.
+* A callout for the current regime, for example "Turbulent since 3 March (82%). Turbulent
+  spells have lasted 19 days on average."
+
+**Acceptance.**
+* On a simulated two-state process, means, volatilities and transitions are recovered within
+  tolerance, and the Viterbi path is more than 90% accurate.
+* The EM log-likelihood never decreases.
+* K = 1 equals the closed-form Gaussian maximum likelihood.
+* Filtered probabilities at t do not change when data after t changes.
+* On the demo portfolio, the turbulent state covers the simulated crash.
+
+### 6.3 Install and launch
+
+* `cmake --install` installs:
+  * the executable;
+  * the documentation;
+  * a desktop entry that runs `qmarket_desk --open`;
+  * a scalable icon.
+* CPack builds `.tar.gz` and `.deb` packages.
+* **Single instance.** When the port is busy and the program answering on it is a QMarket
+  Desk (its `/api/health` says so), a second launch does not fail. It opens the browser on the
+  running instance when `--open` is given, and exits successfully. When the port belongs to
+  another program, the Desk picks a free port, unless `--port` was given explicitly.
