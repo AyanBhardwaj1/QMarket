@@ -1,9 +1,10 @@
 # QMarket
 
 **A C++20 research platform for market microstructure, high-frequency market making, derivatives
-pricing, statistical arbitrage and portfolio risk.**
+pricing, statistical arbitrage and portfolio risk, with a local investing application built on
+it.**
 
-QMarket has five layers:
+QMarket has six layers:
 
 * **Exchange.** An exact L3 matching engine sits inside an agent-based exchange simulator. Order
   flow is driven by a multivariate Hawkes process, and informed traders arbitrage a latent
@@ -14,6 +15,9 @@ QMarket has five layers:
 * **Pricing.** Derivatives pricing and volatility-surface models.
 * **Econometrics.** Time-series econometrics and statistical arbitrage.
 * **Risk.** Portfolio risk.
+* **Application.** QMarket Desk (§2) is a local application built on the other five. One
+  executable serves a browser interface for portfolio risk, allocation, goal planning, options,
+  pairs trading, trade execution and a live market-making arena, all on the user's machine.
 
 The rules:
 
@@ -23,9 +27,10 @@ The rules:
   SciPy.
 * **Pinned in tests.** The reference values are fixed in the test suite.
 
-The library has no third-party dependencies. It is about 14,500 lines of C++20, with 101 test
-cases running about 1.08 million checks. GCC, Clang and AddressSanitizer/UBSan builds all compile
-with zero warnings under `-Wall -Wextra -Wpedantic -Wshadow`.
+The project has no third-party dependencies. It is about 35,700 lines of C++20 and 6,300 lines
+of browser code, with 237 test cases running about 1.18 million checks. GCC, Clang and
+AddressSanitizer/UBSan builds all compile with zero warnings under
+`-Wall -Wextra -Wpedantic -Wshadow`.
 
 The central study is market making under adverse selection.
 
@@ -44,21 +49,27 @@ The central study is market making under adverse selection.
 ## Contents
 
 1. [Architecture](#1-architecture)
-2. [Research results](#2-research-results)
-   * [2.1 Market making under adverse selection](#21-market-making-under-adverse-selection)
-   * [2.2 Empirical properties of the simulated market](#22-empirical-properties-of-the-simulated-market)
-   * [2.3 Optimal execution](#23-optimal-execution)
-   * [2.4 Derivatives pricing and volatility](#24-derivatives-pricing-and-volatility)
-   * [2.5 Statistical arbitrage](#25-statistical-arbitrage)
-   * [2.6 Portfolio construction and risk](#26-portfolio-construction-and-risk)
-3. [Methods](#3-methods)
-4. [Validation](#4-validation)
-5. [Performance](#5-performance)
-6. [Reproducing the results](#6-reproducing-the-results)
-7. [Testing and continuous integration](#7-testing-and-continuous-integration)
-8. [Repository layout](#8-repository-layout)
-9. [Limitations and extensions](#9-limitations-and-extensions)
-10. [References](#10-references)
+2. [QMarket Desk](#2-qmarket-desk)
+   * [2.1 Running it](#21-running-it)
+   * [2.2 Tools](#22-tools)
+   * [2.3 Research inside the application: which leg is the regressor?](#23-research-inside-the-application-which-leg-is-the-regressor)
+   * [2.4 The Arena opponent](#24-the-arena-opponent)
+   * [2.5 Architecture and security](#25-architecture-and-security)
+3. [Research results](#3-research-results)
+   * [3.1 Market making under adverse selection](#31-market-making-under-adverse-selection)
+   * [3.2 Empirical properties of the simulated market](#32-empirical-properties-of-the-simulated-market)
+   * [3.3 Optimal execution](#33-optimal-execution)
+   * [3.4 Derivatives pricing and volatility](#34-derivatives-pricing-and-volatility)
+   * [3.5 Statistical arbitrage](#35-statistical-arbitrage)
+   * [3.6 Portfolio construction and risk](#36-portfolio-construction-and-risk)
+4. [Methods](#4-methods)
+5. [Validation](#5-validation)
+6. [Performance](#6-performance)
+7. [Reproducing the results](#7-reproducing-the-results)
+8. [Testing and continuous integration](#8-testing-and-continuous-integration)
+9. [Repository layout](#9-repository-layout)
+10. [Limitations and extensions](#10-limitations-and-extensions)
+11. [References](#11-references)
 
 ---
 
@@ -93,6 +104,7 @@ The central study is market making under adverse selection.
    stats/ statarb/  OLS/HAC, unit roots, cointegration, GARCH, Kalman, pairs, PCA stat-arb, PSR/DSR
    risk/            shrinkage, random-matrix denoising, min-variance, ERC, HRP, VaR/ES and backtests
    math/ core/      linear algebra, optimisers, special functions, Sobol', RNG, lock-free primitives
+   net/ app/        HTTP/1.1 + WebSocket server, JSON services and the QMarket Desk application (§2)
 ```
 
 | Module | Namespace | Lines | Contents |
@@ -100,26 +112,275 @@ The central study is market making under adverse selection.
 | `core` | `qm` | 441 | Integer price/quantity types, xoshiro256** RNG with jump-ahead, object pool, SPSC ring, latency histogram |
 | `math` | `qm::math` | 2,049 | Special functions, dense linear algebra, Brent / Newton / golden-section / Nelder–Mead / Levenberg–Marquardt, Sobol′ (1,024 dimensions) |
 | `lob` | `qm::lob` | 651 | L3 order book, hierarchical bitset, flat id map, depth snapshots |
-| `sim` | `qm::sim` | 725 | Multivariate Hawkes simulation, likelihood, EM and goodness of fit; agent-based market |
+| `sim` | `qm::sim` | 753 | Multivariate Hawkes simulation, likelihood, EM and goodness of fit; agent-based market |
 | `signals` | `qm::signals` | 515 | Micro-price, order-flow imbalance, VPIN, realised measures, alpha features |
 | `strategy` | `qm::strategy` | 540 | Avellaneda–Stoikov, GLFT, fill-intensity estimation, market makers, Almgren–Chriss |
 | `backtest` | `qm::backtest` | 501 | Event-driven, latency-aware backtester |
 | `pricing` | `qm::pricing` | 1,462 | Black–Scholes/Bachelier, Heston, Monte Carlo and RQMC, American options, SABR, rough Bergomi |
 | `vol` | `qm::vol` | 331 | SVI, SSVI, arbitrage diagnostics, Dupire local volatility |
 | `stats` | `qm::stats` | 1,869 | Descriptive statistics, OLS/HAC, ADF, cointegration, mean reversion, GARCH, Kalman, performance statistics |
-| `statarb` | `qm::statarb` | 524 | Synthetic markets, vectorised backtester, Kalman pairs, Avellaneda–Lee |
-| `risk` | `qm::risk` | 738 | Covariance estimation, portfolio construction, VaR/ES and backtests |
-| tests / apps / bench | | 2,289 / 1,320 / 441 | 101 test cases, 6 research applications, 3 benchmark suites |
+| `statarb` | `qm::statarb` | 547 | Synthetic markets, vectorised backtester, Kalman pairs, Avellaneda–Lee |
+| `risk` | `qm::risk` | 745 | Covariance estimation, portfolio construction, VaR/ES and backtests |
+| `net` | `qm::net` | 4,863 | HTTP/1.1 and WebSocket server, JSON, router, SHA-1, base64, embedded assets |
+| `app` | `qm::app` | 9,257 | QMarket Desk: workspace, CSV import, demo data, analytics services, arena |
+| tests / apps / bench | | 9,089 / 1,653 / 441 | 237 test cases, 6 research applications and `qmarket_desk`, 3 benchmark suites |
+| `web/` | | 6,290 | The Desk interface: ES modules, CSS and HTML, embedded at build time |
 
 ---
 
-## 2. Research results
+## 2. QMarket Desk
+
+QMarket Desk puts the library to work in a local application for individual investors and
+students of markets. One executable, `qmarket_desk`, contains:
+
+* a multithreaded HTTP/1.1 and WebSocket server;
+* a JSON API over the library ([docs/DESK_API.md](docs/DESK_API.md));
+* the browser interface, compiled into the binary.
+
+It needs no network connection, account, database or language runtime, and it loads no
+third-party code. Datasets and portfolios are files in a workspace folder on the user's own
+machine. Each result comes with a reading in plain language, and the models behind it are
+the ones studied in §3 and validated in §5. The product requirements are in
+[docs/DESK_PRD.md](docs/DESK_PRD.md).
+
+![QMarket Desk: overview of a portfolio](docs/images/desk-overview.png)
+
+### 2.1 Running it
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+```
+```bash
+cmake --build build --target qmarket_desk
+```
+```bash
+./build/qmarket_desk --open
+```
+
+The interface is then at `http://127.0.0.1:8740/`. On first start the workspace is created
+with a demo universe and a demo portfolio, so every page has data immediately.
+
+| Option | Default | Effect |
+|---|---|---|
+| `--host ADDR` | `127.0.0.1` | Interface to bind. A non-loopback address prints a warning. |
+| `--port N` | `8740` | Port; `0` picks a free one. |
+| `--data-dir DIR` | `$QMARKET_HOME`, else `~/.qmarket` | Workspace folder. |
+| `--web-root DIR` | embedded copy | Serve the interface from disk, for development. |
+| `--threads N` | cores, at least 2 | Request worker threads. |
+| `--open` | off | Open the interface in the default browser. |
+| `--verbose` | off | Log every request. |
+| `--check` | | Self-test, described below. |
+
+`--check` starts the server on a free port with a temporary workspace and calls every
+service over loopback HTTP. It checks the shape of each response and that the embedded
+interface is served, then exits non-zero on any failure. CI runs it on every push:
+
+```
+QMarket Desk 0.1.0 self-test on http://127.0.0.1:42625/
+  ok   health           /api/health                   0.3 ms
+  ok   datasets         /api/datasets                 0.1 ms
+  ok   dataset detail   /api/datasets/demo            4.8 ms
+  ok   portfolios       /api/portfolios               0.4 ms
+  ok   risk             /api/risk                   215.3 ms
+  ok   optimise         /api/optimize                14.0 ms
+  ok   plan             /api/plan                    19.0 ms
+  ok   option price     /api/options/price           15.0 ms
+  ok   option strategy  /api/options/strategy         7.3 ms
+  ok   pairs scan       /api/pairs/scan              75.8 ms
+  ok   execution        /api/execution/plan           0.6 ms
+  ok   arena            /api/arena/sessions          16.5 ms
+  ok   leaderboard      /api/arena/leaderboard        0.2 ms
+  ok   interface        /                        embedded
+PASSED: 0 of 14 checks failed
+```
+
+### 2.2 Tools
+
+| Tool | What it answers | Methods |
+|---|---|---|
+| Data and portfolios | Bring in prices; record holdings | CSV import in wide, long or OHLCV layout, with the layout, separator and date format detected per file. Dates are inner-joined across symbols, and suspicious moves produce warnings. Portfolios are kept as shares plus cash, or as weights. |
+| Portfolio risk | How much could this portfolio lose, and which model should be trusted? | VaR and expected shortfall from historical simulation, Gaussian, Cornish–Fisher, and filtered historical simulation on GARCH(1,1) and GJR-GARCH(1,1). Each model is backtested over a rolling 500-day window with the Kupiec and Christoffersen tests; the recommended model is the cheapest one that passes. Also: sample, Ledoit–Wolf, constant-correlation Ledoit–Wolf or random-matrix-denoised covariance; Euler risk contributions; drawdown, rolling volatility, the worst days and months; user-defined shock scenarios; a next-day GARCH volatility forecast with its half-life. |
+| Optimiser | What allocation, and what trades get there? | Equal weight, inverse volatility, minimum variance (unconstrained and long-only), equal risk contribution, hierarchical risk parity and maximum diversification, with a weight cap. Each method gets a walk-forward backtest after costs, a probabilistic Sharpe ratio, effective number of assets, and the trade list from current holdings. |
+| Goal planner | Will the savings plan reach the target, and how much can be withdrawn? | Monte Carlo with up to 50,000 paths. Monthly returns come from a stationary block bootstrap of the portfolio's own history, or from a Student-t model. The plan covers contribution growth, inflation, monthly fees and inflation-indexed withdrawals. Outputs are fan charts in nominal and real terms, the probabilities of reaching the target and of running out, and the fee drag. The withdrawal that survives 90% of paths is exact rather than searched: before depletion, wealth on each path is affine in the withdrawal. |
+| Options lab | What is this option or spread worth, and what can it make or lose? | Black–Scholes and Heston (COS) for European options; American options on a 1,001-step Leisen–Reimer tree, with the early-exercise premium shown. Greeks through vanna and volga, and implied volatility by Brent's method. Multi-leg strategies get payoff at expiry and at a chosen date, breakevens, position Greeks, and chance of profit from 200,000 lognormal or Student-t terminal prices. Smiles are fitted with SVI, with Durrleman's butterfly condition and the implied risk-neutral density. |
+| Pairs scanner | Which pairs really mean-revert, and would trading one have paid? | Engle–Granger tests on every pair, with MacKinnon p-values, a Bonferroni threshold, the expected number of false positives, half-life and Hurst exponent. Then a walk-forward backtest with the latent-spread Kalman model on log prices (§2.3), a stationary-bootstrap Sharpe interval and the deflated Sharpe ratio for the number of pairs scanned. |
+| Execution planner | How should a large order be worked, and what will it cost? | The Almgren–Chriss closed-form schedule, with impact parameters calibrated from spread, average daily volume and volatility. It shows expected cost and its standard deviation against TWAP, the efficient frontier over risk aversion, peak participation, and the trade's half-life 1/κ. |
+| Arena | What is it like to make markets against informed flow? | The agent-based simulator of §4.4, run in real time over a WebSocket: Hawkes order flow, informed traders and optional news jumps. The player trades limit, market, IOC and post-only orders with 50 ms latency, maker rebates and taker fees, against a GLFT market-making bot (§2.4). The end-of-session report gives P&L, spread capture, markouts at 1, 5 and 30 seconds, and the fair value the player could not see; a local leaderboard keeps the best sessions. |
+| Methods | What does each number mean? | A reference page for every model used: definition, assumptions and the original paper. |
+
+<p>
+<img src="docs/images/desk-risk.png" width="49%" alt="Portfolio risk: model comparison and backtests">
+<img src="docs/images/desk-options.png" width="49%" alt="Options lab: iron condor payoff and Greeks">
+</p>
+<p>
+<img src="docs/images/desk-pairs.png" width="49%" alt="Pairs scanner: walk-forward backtest">
+<img src="docs/images/desk-arena.png" width="49%" alt="Arena: live order book and price chart">
+</p>
+
+Each service handles a request quickly on the demo universe (4-vCPU VM, Release build; the
+best of three):
+
+| Request | Work | Time |
+|---|---|---|
+| Portfolio risk, 3 years | 5 models, 1,280 one-day-ahead backtest forecasts including 26 GARCH refits | 234 ms |
+| Optimiser | 7 methods, each with a walk-forward backtest | 21 ms |
+| Goal planner | 5,000 bootstrap paths over 30 years, with a withdrawal phase | 28 ms |
+| American option | 1,001-step Leisen–Reimer tree with Greeks | 11 ms |
+| Heston option | COS price with bump-and-reprice Greeks | 2 ms |
+| Iron condor | 4 legs, 241-point payoff grid, 200,000 Student-t paths | 10 ms |
+| Smile | SVI fit to 9 quotes, density and arbitrage check | 16 ms |
+| Pairs scan | 66 Engle–Granger tests with MacKinnon p-values | 68 ms |
+| Pairs backtest | two direction fits, walk-forward Kalman, bootstrap interval | 465 ms |
+| Execution plan | closed form, TWAP comparison and a 12-point frontier | 1 ms |
+
+### 2.3 Research inside the application: which leg is the regressor?
+
+The demo universe has a known answer. Eleven of its twelve price series are simulated with
+GARCH volatility, Student-t shocks (5 degrees of freedom), market, rates and sector factors, a
+crash and a rate shock. The twelfth is built as a cointegrated partner of the first healthcare
+stock:
+
+$$\log P_{\text{HLTH-2},t} = \log P_{\text{HLTH-1},t} + \log 0.6 + b_t,\qquad b_t = 0.92\,b_{t-1} + \varepsilon_t,$$
+
+with a basis b of 3% stationary standard deviation and a half-life of 8.3 days. So the true
+relationship has a log hedge ratio of 1, φ = 0.92, and HLTH-1 is the leg that moves on its own.
+
+**The scan.** Of the 66 pairs, 7 have an Engle–Granger p-value below 5%, against 3.3 expected
+false positives if none were cointegrated. Only HLTH-1/HLTH-2 clears the Bonferroni threshold
+of 0.00076 (p = 5×10⁻⁶, OLS hedge ratio 0.96, half-life 7.9 days).
+
+**Direction matters for the latent-spread model.** The model is
+`log y = α + β_t log x + s_t + ε_t`, with β a random walk and s an AR(1) spread. It conditions
+on x. With HLTH-1 as y and HLTH-2 as x, the regressor itself carries the basis. The spread
+conditional on that x is no longer the stationary basis, and the maximum-likelihood fit puts
+φ at its 0.999 bound:
+
+| Model | φ | Half-life | Spread s.d. | Trades | Sharpe, out of sample |
+|---|---|---|---|---|---|
+| HLTH-2 on HLTH-1 (correct) | 0.923 | 8.7 days | 2.97% | 26 | 1.90 |
+| HLTH-1 on HLTH-2 (reversed) | 0.999 (bound) | 693 days | 16.4% | 6 | 0.13 |
+
+Engle–Granger hides this, because OLS residuals are stationary in both directions. The
+service therefore fits both orders on the calibration window only. It keeps the order with
+the higher joint log-likelihood `log p(y | x) + log p(x)`, where x follows a Gaussian random
+walk. On the demo, that order is HLTH-2 on HLTH-1, by 77.5 log-likelihood points, and the
+result is the same whichever leg the user enters first. Filtering on log prices makes the
+hedge a dollar ratio, so the position holds 1 unit of currency of y against β of x; the fitted
+β ends at 1.02, against a true value of 1.
+
+**The backtest after the choice** (entry |z| = 2, exit 0.5, stop 4, 2 bp per trade, 500-day
+calibration, re-estimated every 63 days on a 750-day window):
+
+| Pair | φ | Trades | Sharpe | 95% bootstrap interval | Deflated Sharpe (66 trials) |
+|---|---|---|---|---|---|
+| HLTH-2 / HLTH-1 (planted) | 0.923 | 26 | 1.90 | [1.41, 2.40] | 1.00 |
+| BOND-AGG / GOLD-SPOT (2nd in scan) | 0.962 | 5 | −0.57 | [−1.25, 0.14] | 0.00 |
+| HLTH-1 / UTIL-1 (3rd) | 0.999 (bound) | 6 | 0.27 | [−0.27, 0.81] | 0.05 |
+| HLTH-2 / UTIL-1 (4th) | 0.964 | 9 | 0.44 | [−0.06, 0.98] | 0.13 |
+| TECH-2 / REIT-1 (5th) | 0.974 | 3 | −0.37 | [−0.93, 0.24] | 0.00 |
+
+The planted pair earns 9.0% a year at 4.6% volatility with a 4.0% maximum drawdown. Every
+nominally significant false positive fails out of sample, and the deflated Sharpe ratio
+separates them from the real pair.
+
+### 2.4 The Arena opponent
+
+The Arena's bot is the forecast-aware GLFT quoter of §3.1, scaled down to play against a
+person:
+* 2-lot post-only quotes;
+* a fair value of mid + a 5-second linear forecast, capped at ±0.5 ticks;
+* decisions at 2 Hz and the player's own 50 ms latency.
+
+It calibrates its microprice chain and forecast once per scenario, on a separate session. It
+re-fits σ and the fill intensity Λ(δ) = A·exp(−kδ) online from the tape.
+
+Its results over 24 seeds of 300 simulated seconds, with no player:
+
+| Scenario | Bot P&L per session | Sessions positive | Fills | Markout 1 s / 5 s / 30 s (ticks per lot) |
+|---|---|---|---|---|
+| Calm | +205 ± 32 | 24/24 | ~87 | −0.06 / +0.08 / +0.48 |
+| Normal | +116 ± 25 | 20/24 | ~158 | −0.37 / −0.45 / −0.50 |
+| Volatile | +292 ± 26 | 24/24 | ~339 | −1.00 / −1.22 / −1.20 |
+| News | +75 ± 29 | 16/24 | ~163 | −0.53 / −0.74 / −0.73 |
+
+Markouts are negative in every scenario but calm, so informed traders do pick the bot off.
+On the normal scenario the 5-second loss is 0.45 ticks per lot, smaller than the 0.73 ticks of
+spread captured plus the 0.2-tick maker rebate, and that margin is the bot's profit. Quoted
+around the mid with the same model and no forecast, it loses −170 ± 36 per session, with 2 of
+24 positive. A player who quotes symmetrically around the mid meets the result of §3.1 at first
+hand.
+
+### 2.5 Architecture and security
+
+```
+ browser (ES modules, SVG charts)            scripts, notebooks
+        |  HTTP/1.1 + WebSocket (RFC 6455)         |  HTTP + JSON
+        v                                          v
+ +------------------------------ qm::net::HttpServer ------------------------------+
+ |  I/O thread: epoll (poll fallback) + eventfd waker, incremental HTTP parser,     |
+ |  keep-alive, chunked bodies, WebSocket framing with its own SHA-1 and base64    |
+ |  worker pool: handlers run off the I/O thread; completions return by queue       |
+ |  checks: Host allowlist, Origin on state-changing requests, JSON content type,   |
+ |  size limits, idle and close timeouts, graceful shutdown with a 3 s grace       |
+ +-----------+---------------------------------------------------+-----------------+
+             | Router: REST routes                                | /ws/arena/:id
+             v                                                    v
+ +---------- qm::app services -----------+          +--------- ArenaManager ---------+
+ | risk, optimise, plan, options,        |          | sessions: MarketSimulator +   |
+ | pairs, execution, workspace           |          | OrderBook + latency queue +    |
+ +-----------+---------------------------+          | GLFT bot, ~10 Hz ticks,        |
+             | library calls                         | report and leaderboard        |
+             v                                       +--------------------------------+
+   qm::risk  qm::stats  qm::pricing  qm::vol  qm::statarb  qm::strategy  qm::sim  qm::lob
+```
+
+* **Server.** One I/O thread owns every socket and runs an epoll loop, woken through an
+  eventfd; other platforms fall back to poll and a pipe. The HTTP/1.1 parser is incremental and
+  strict: conflicting `Content-Length` and `Transfer-Encoding` headers are a 400. It handles
+  chunked bodies, pipelining and keep-alive. Limits are 64 KiB of headers, 16 MiB of body, 256
+  connections and a 30 s idle timeout. Handlers run on a worker pool, so a slow request never
+  blocks the event loop. On SIGINT or SIGTERM the server stops accepting, finishes in-flight
+  requests and sends WebSocket close frames, within a 3-second grace period.
+* **WebSocket.** RFC 6455 with:
+  * the handshake, using the server's own SHA-1 and base64;
+  * reassembly of fragmented messages;
+  * rejection of unmasked client frames and of reserved bits;
+  * streaming UTF-8 validation of text frames;
+  * ping and pong, and a close handshake with a timeout;
+  * limits of 1 MiB per message and 8 MiB of queued output.
+* **Local-only by default.** The server binds to loopback. Three checks stop a web page in the
+  same browser from driving it:
+  * a `Host` allowlist, which defeats DNS rebinding;
+  * an `Origin` check on every state-changing request and on WebSocket upgrades, against
+    cross-site request forgery;
+  * a required `application/json` content type, which a cross-site form cannot send.
+* **Response headers.** A strict Content-Security-Policy (`default-src 'self'`,
+  `frame-ancestors 'none'`), plus `nosniff`, `no-referrer` and `X-Frame-Options: DENY`.
+  Static files are served with content-hash ETags; path traversal is rejected.
+* **Persistence.** Every write goes to a temporary file, which is fsynced, renamed over the
+  target, and followed by an fsync of the directory. A crash therefore leaves either the old
+  file or the new one, never a torn file.
+* **Interface.** About 6,300 lines of plain ES modules and CSS: no framework, no build step,
+  no external requests. Charts are hand-drawn SVG, with tooltips, keyboard focus, data-table
+  fallbacks, and light and dark themes. At build time, `cmake/embed_assets.cmake` turns
+  `web/` into byte arrays linked into the executable.
+* **Determinism.** Arena sessions are reproducible from their seed: the same seed and the same
+  actions give the same report. Without player input, the market also does not depend on how
+  the clock is advanced. Getting there meant fixing one bug. The simulator drew the size and
+  the price of a limit order as two arguments of one function call, whose evaluation order C++
+  leaves unspecified, so GCC and Clang built different markets from the same seed. The draws
+  are now sequenced, and the research applications print byte-identical results under both
+  compilers.
+
+---
+
+## 3. Research results
 
 All numbers in this section are produced by the applications in `apps/`, with the seeds given.
 Every stochastic component is seeded, so the tables reproduce exactly on any platform that uses
-the same compiler and flags (see [Reproducing the results](#6-reproducing-the-results)).
+the same compiler and flags (see [Reproducing the results](#7-reproducing-the-results)).
 
-### 2.1 Market making under adverse selection
+### 3.1 Market making under adverse selection
 
 **Question.** The classical optimal market-making models have closed-form quotes:
 
@@ -134,7 +395,7 @@ more than the market maker, and what fixes them?
 
 | Item | Value |
 |---|---|
-| Market | Agent-based simulator ([§3.4](#34-agent-based-market-simulator)); tick \$0.01, lot of 100 shares, so one tick-lot is \$1 |
+| Market | Agent-based simulator ([§4.4](#44-agent-based-market-simulator)); tick \$0.01, lot of 100 shares, so one tick-lot is \$1 |
 | In-sample session | Seed 2024, 2 hours. It calibrates Λ(δ), the micro-price chain and the linear alpha |
 | Out-of-sample sessions | Seed 2025 for the detailed table; seeds 2125–2132 for the 8-session robustness study |
 | Latency | 250 µs order entry, 150 µs market data and execution reports |
@@ -242,7 +503,7 @@ annualised figure would describe the simulator more than the strategy, so it is 
 The backtester likewise reports no within-session Sharpe ratio, because 60 one-minute PnL
 increments from one stationary hour cannot support an annual figure.
 
-### 2.2 Empirical properties of the simulated market
+### 3.2 Empirical properties of the simulated market
 
 The simulator is calibrated so that its output reproduces the stylized facts of electronic
 limit-order markets. Source: `qm_microstructure 4 11`, a 4-hour session with 433,752 events,
@@ -266,7 +527,7 @@ The table shows three effects:
 The variance ratio is VR(60) = Var(r₆₀)/(60·Var(r₁)) = 2.30. Short-horizon returns are
 positively autocorrelated because the mid adjusts to the efficient price gradually, through
 informed order flow, rather than instantly. This is the price-discovery lag that makes the
-alpha in §2.1 possible.
+alpha in §3.1 possible.
 
 **Spread and book shape.** This is a large-tick market:
 
@@ -316,7 +577,7 @@ recovers 94.7% of it from 100 ms data. The Roll (1984) estimator gives an effect
 Impact is linear in OFI. Integrating OFI over five levels (Xu, Gould & Howison 2019) more than
 doubles the explained variance at 1 s.
 
-### 2.3 Optimal execution
+### 3.3 Optimal execution
 
 Almgren–Chriss liquidation of 1,000,000 shares over one day in 50 slices. The volatility and
 impact parameters are those of the original paper's numerical example: σ = 0.95,
@@ -335,7 +596,7 @@ At λ = 10⁻⁶, a 20,000-path Monte-Carlo simulation of the implementation sho
 of \$2,688,634 (closed form \$2,691,771) and a standard deviation of \$523,724 (closed form
 \$527,347).
 
-### 2.4 Derivatives pricing and volatility
+### 3.4 Derivatives pricing and volatility
 
 Source: `qm_pricing`. Full method descriptions are in [docs/PRICING.md](docs/PRICING.md).
 
@@ -411,7 +672,7 @@ That is the empirical feature diffusive stochastic-volatility models cannot repr
   no-arbitrage conditions, and its Dupire local volatility is computed directly from total
   implied variance.
 
-### 2.5 Statistical arbitrage
+### 3.5 Statistical arbitrage
 
 Source: `qm_statarb`, seed 2718. The data are synthetic markets with known ground truth, so
 estimators can be scored against the true parameters. Details are in
@@ -476,7 +737,7 @@ configurations tried. At the paper's threshold of 1.25:
 
 Both strategies are tested to show no edge on independent random walks.
 
-### 2.6 Portfolio construction and risk
+### 3.6 Portfolio construction and risk
 
 Source: `qm_risk`, seed 7.
 
@@ -541,11 +802,11 @@ match tail risk.
 
 ---
 
-## 3. Methods
+## 4. Methods
 
 The equations below are the ones implemented. Notation follows the cited papers.
 
-### 3.1 Numerical core
+### 4.1 Numerical core
 
 * **Random numbers.** xoshiro256** seeded by SplitMix64, with `jump()` giving 2¹²⁸ independent
   streams. Normals use the Marsaglia polar method. Poisson draws use Hörmann's PTRS for means
@@ -568,7 +829,7 @@ The equations below are the ones implemented. Notation follows the cited papers.
   * Adaptive Nelder–Mead (Gao & Han 2012).
   * Levenberg–Marquardt with Nielsen damping updates and box constraints by projection.
 
-### 3.2 Matching engine
+### 4.2 Matching engine
 
 | Component | Design | Cost |
 |---|---|---|
@@ -592,7 +853,7 @@ matcher. It requires identical trade sequences (maker, taker, price and quantity
 depth at every price after every operation. The bitset and the hash map have their own
 brute-force cross-checks.
 
-### 3.3 Hawkes processes
+### 4.3 Hawkes processes
 
 A D-dimensional Hawkes process with exponential kernels has conditional intensity
 
@@ -624,7 +885,7 @@ U_{ij} \leftarrow e^{-\beta\Delta}\,(U_{ij} + \Delta\,R_{ij}),
   increments $\tau_k = \int_{t_{k-1}}^{t_k}\lambda_i(s)\,ds$ are i.i.d. Exp(1) under the
   correct model. They are tested with Kolmogorov–Smirnov.
 
-### 3.4 Agent-based market simulator
+### 4.4 Agent-based market simulator
 
 The simulator superposes four mechanisms. Each one reproduces a documented empirical feature.
 
@@ -638,7 +899,7 @@ The simulator superposes four mechanisms. Each one reproduces a documented empir
 Order sizes are lognormal: means of 4 lots for limits, 3 for market orders and 4 for informed
 orders. Throughput is about 4.4–5.1 million events per second, 145,000–170,000× real time.
 
-### 3.5 Microstructure signals
+### 4.5 Microstructure signals
 
 * **Micro-price** (Stoikov 2018). The state is x = (imbalance bucket, spread). It is modelled as
   a Markov chain estimated from fixed-interval book samples, and symmetrised under
@@ -682,7 +943,7 @@ e_n = \mathbb{1}\{P^b_n \ge P^b_{n-1}\}q^b_n - \mathbb{1}\{P^b_n \le P^b_{n-1}\}
   The target is the 5-second mid change, fit by OLS. The same `AlphaFeatures` object computes
   the features during fitting and during live quoting, so research and trading cannot diverge.
 
-### 3.6 Market making and execution
+### 4.6 Market making and execution
 
 * **Avellaneda & Stoikov (2008).** For inventory q, the reservation price and total spread are
 
@@ -720,7 +981,7 @@ x_j = X\,\frac{\sinh\big(\kappa(T - t_j)\big)}{\sinh(\kappa T)}, \qquad
   The code also gives the expected cost, the variance and the efficient frontier in closed
   form, plus a Monte-Carlo shortfall simulator for validation.
 
-### 3.7 Backtester
+### 4.7 Backtester
 
 The backtester interleaves simulator events, strategy order arrivals, delayed market data and
 delayed execution reports on one event clock.
@@ -742,7 +1003,7 @@ delayed execution reports on one event clock.
   * Markouts at 0.1, 1, 5 and 30 s: the adverse-selection curve.
   * Order-to-trade ratio and number of market-data updates.
 
-### 3.8 Derivatives pricing
+### 4.8 Derivatives pricing
 
 * **Black–Scholes–Merton, Black-76 and Bachelier.** Prices and eight Greeks, including vanna and
   volga, are computed on the forward with `erfc`-based CDFs.
@@ -780,7 +1041,7 @@ delayed execution reports on one event clock.
   * older cells use a Riemann sum at the optimal evaluation points;
   * the discrete compensator is exact, so $E[V_t] = \xi_0$ holds with no discretisation bias.
 
-### 3.9 Volatility surfaces
+### 4.9 Volatility surfaces
 
 * **Raw SVI** (Gatheral 2004). In total implied variance,
   $w(k) = a + b\big(\rho(k-m) + \sqrt{(k-m)^2 + \sigma^2}\big)$. Calibration is quasi-explicit
@@ -799,7 +1060,7 @@ g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac
 * **Dupire local variance** from total implied variance:
   $\sigma^2_{\text{loc}}(k, T) = \partial_T w / g(k)$.
 
-### 3.10 Econometrics
+### 4.10 Econometrics
 
 * **OLS.** Solved by Householder QR. Covariances are classical, White HC0 and Newey–West HAC
   with the automatic Bartlett bandwidth $\lfloor 4(n/100)^{2/9}\rfloor$. AIC and BIC are
@@ -836,7 +1097,7 @@ g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac
     $s_t = \phi s_{t-1} + \eta_t$. Its likelihood uses an allocation-free three-state filter at
     about 52 million steps/s.
 
-### 3.11 Statistical arbitrage and performance statistics
+### 4.11 Statistical arbitrage and performance statistics
 
 * **Vectorised backtester.** Weights chosen at the close of day t earn
   $R_{t+1} = \sum_i w_{t,i} r_{t+1,i} - c\sum_i |w_{t,i} - w_{t-1,i}|$.
@@ -859,7 +1120,7 @@ g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac
   where γ_E is the Euler–Mascheroni constant. The module also gives the Minimum Track Record
   Length, and confidence intervals from the stationary bootstrap of Politis & Romano (1994).
 
-### 3.12 Portfolio risk
+### 4.12 Portfolio risk
 
 * **Ledoit–Wolf shrinkage.** The estimator is $\hat\Sigma = \delta F + (1-\delta)S$, with the
   analytic optimal intensity. The target F is either the scaled identity (2004) or the
@@ -889,7 +1150,7 @@ g(k) = \Big(1 - \frac{k\,w'}{2w}\Big)^2 - \frac{w'^2}{4}\Big(\frac{1}{w} + \frac
 
 ---
 
-## 4. Validation
+## 5. Validation
 
 Every reference value below is pinned in `tests/`. A regression in any estimator fails the
 build.
@@ -930,7 +1191,7 @@ build.
 
 ---
 
-## 5. Performance
+## 6. Performance
 
 Measured on a shared 4-vCPU cloud VM with GCC 13 `-O3`, single-threaded unless noted. Timings
 vary by roughly 10–20% between runs.
@@ -955,7 +1216,7 @@ vary by roughly 10–20% between runs.
 
 ---
 
-## 6. Reproducing the results
+## 7. Reproducing the results
 
 Requirements: CMake ≥ 3.20 and a C++20 compiler (GCC ≥ 12 or Clang ≥ 15). There are no other
 dependencies.
@@ -979,23 +1240,25 @@ Build options:
 
 | Command | Reproduces | Runtime |
 |---|---|---|
-| `./build/qm_market_making 1 2024` | §2.1: calibration, single-session table, 8-session robustness, latency sweep | ~5 s |
-| `./build/qm_microstructure 4 11` | §2.2 and §2.3: stylized facts, Hawkes MLE, signature plot, OFI impact, Almgren–Chriss | ~1 s |
-| `./build/qm_pricing` | §2.4: Heston, variance reduction, American options, calibrations, rough Bergomi, arbitrage | ~6 s |
-| `./build/qm_statarb` | §2.5: cointegration, Kalman pairs, Avellaneda–Lee | ~5 s |
-| `./build/qm_risk` | §2.6: covariance estimation, allocation, VaR backtests, tail shape | ~4 s |
+| `./build/qm_market_making 1 2024` | §3.1: calibration, single-session table, 8-session robustness, latency sweep | ~5 s |
+| `./build/qm_microstructure 4 11` | §3.2 and §3.3: stylized facts, Hawkes MLE, signature plot, OFI impact, Almgren–Chriss | ~1 s |
+| `./build/qm_pricing` | §3.4: Heston, variance reduction, American options, calibrations, rough Bergomi, arbitrage | ~6 s |
+| `./build/qm_statarb` | §3.5: cointegration, Kalman pairs, Avellaneda–Lee | ~5 s |
+| `./build/qm_risk` | §3.6: covariance estimation, allocation, VaR backtests, tail shape | ~4 s |
 | `./build/qm_live_pipeline 2000000` | Threaded feed → strategy → gateway latency | < 1 s |
-| `./build/bench_lob`, `./build/bench_pricing`, `./build/bench_risk` | §5 | ~2 s / ~5 s / ~10 s |
+| `./build/bench_lob`, `./build/bench_pricing`, `./build/bench_risk` | §6 | ~2 s / ~5 s / ~10 s |
+| `./build/qmarket_desk --check` | §2.1: every Desk service over loopback HTTP | < 1 s |
+| `./build/qmarket_desk`, then the Pairs scanner and the Arena | §2.3 and §2.4 on the demo universe | interactive |
 
 The first argument of `qm_market_making` and `qm_microstructure` is the session length in
 hours, and the second is the seed.
 
 ---
 
-## 7. Testing and continuous integration
+## 8. Testing and continuous integration
 
-* **Test suite.** The self-registering suite `qm_tests` has 101 test cases and about
-  1,083,000 checks, and runs in about 5 s in Release.
+* **Test suite.** The self-registering suite `qm_tests` has 237 test cases and about
+  1,179,000 checks, and runs in about 10 s in Release.
 * **Test types:**
   * unit tests;
   * randomized differential tests: the matching engine, bitset and hash map against
@@ -1004,14 +1267,21 @@ hours, and the second is the seed.
     goodness of fit;
   * pinned reference values from statsmodels, arch, scikit-learn and SciPy;
   * property tests: put–call parity, martingale conditions, antisymmetry, monotonicity and the
-    accounting identities.
+    accounting identities;
+  * server tests over real loopback sockets: HTTP parsing edge cases and request smuggling
+    shapes, WebSocket framing and close handshakes, the Host and Origin checks, limits and
+    timeouts;
+  * Desk service tests: each endpoint's contract and validation, recovery of planted effects
+    (the cointegrated pair, the leverage-free volatility model), workspace persistence and
+    corrupt-file handling, and replayable Arena sessions.
 * **CI.** `.github/workflows/ci.yml` builds and tests three configurations with `-Werror`:
   GCC Release, Clang Release, and GCC with AddressSanitizer + UndefinedBehaviorSanitizer. The
-  non-sanitizer jobs also run each research application as a smoke test.
+  non-sanitizer jobs also run each research application as a smoke test, and every job runs
+  `qmarket_desk --check`.
 
 ---
 
-## 8. Repository layout
+## 9. Repository layout
 
 ```
 include/qm/
@@ -1029,12 +1299,20 @@ include/qm/
   vol/       svi.hpp
   statarb/   synthetic.hpp backtest.hpp strategies.hpp
   risk/      covariance.hpp portfolio.hpp var.hpp
+  net/       json.hpp http.hpp http_parser.hpp http_server.hpp websocket.hpp sha1.hpp base64.hpp
+             assets.hpp
+  app/       api.hpp workspace.hpp csv_import.hpp demo_data.hpp analytics.hpp (risk, optimiser,
+             planner, pairs) options_service.hpp execution_service.hpp arena*.hpp, and shared
+             helpers: selection, estimation, sampling, portfolio_math, dates, service_util
   test/      qm_test.hpp
 src/         implementations, compiled into the static library libqmarket
 tests/       test_*.cpp, one runner (qm_tests)
 apps/        qm_market_making qm_microstructure qm_pricing qm_statarb qm_risk qm_live_pipeline
+             qmarket_desk
 bench/       bench_lob bench_pricing bench_risk
-docs/        MICROSTRUCTURE.md PRICING.md STATARB_RISK.md
+web/         index.html, css/, js/ (app shell, API client, SVG charts) and js/views/ (one per page)
+cmake/       embed_assets.cmake: compiles web/ into the qmarket_desk executable
+docs/        MICROSTRUCTURE.md PRICING.md STATARB_RISK.md DESK_PRD.md DESK_API.md images/
 ```
 
 Further reading:
@@ -1044,6 +1322,8 @@ Further reading:
 * [docs/PRICING.md](docs/PRICING.md): numerical methods for pricing and volatility surfaces.
 * [docs/STATARB_RISK.md](docs/STATARB_RISK.md): econometrics, statistical arbitrage and
   portfolio risk.
+* [docs/DESK_PRD.md](docs/DESK_PRD.md): product requirements for QMarket Desk.
+* [docs/DESK_API.md](docs/DESK_API.md): the Desk's HTTP and WebSocket API.
 
 **Implementation notes.**
 
@@ -1056,13 +1336,13 @@ Further reading:
 
 ---
 
-## 9. Limitations and extensions
+## 10. Limitations and extensions
 
 * **One simulated venue.** The market-making results come from one simulated venue with a single
   asset and a stationary parameterisation. Real markets have intraday seasonality, regime
   changes, news and competing liquidity providers. A natural extension is a population of
   competing market makers with heterogeneous latency, which would make the latency result in
-  §2.1 sharper.
+  §3.1 sharper.
 * **Simple latency model.** Latency is a fixed delay, with no jitter, exchange-side queueing or
   matching-engine throttling. Queue position is exact, but the race to the queue is not modelled.
 * **Linear alpha.** The forecast is linear in three features and fit in-sample on a single
@@ -1072,12 +1352,18 @@ Further reading:
 * **Synthetic data.** Stat-arb and risk studies use synthetic data with known ground truth, which
   allows exact scoring of estimators. Applying them to market data needs a data adapter, which
   is not part of the library.
+* **Desk data.** The Desk works on end-of-day prices that the user imports, and on its
+  synthetic demo universe. It has no broker or market-data connection, by design, because it
+  makes no network requests. Its risk and planning results inherit the usual limits of
+  historical estimation: a short or unrepresentative history gives confident-looking but
+  fragile numbers, which is why every model is backtested and every Sharpe ratio is shown with
+  its interval.
 * **Sharpe ratios.** Market-making Sharpe ratios are reported per session and not annualised, for
-  the reasons in §2.1.
+  the reasons in §3.1.
 
 ---
 
-## 10. References
+## 11. References
 
 **Market microstructure and order flow**
 * Bacry, E., Mastromatteo, I. & Muzy, J.-F. (2015). Hawkes processes in finance. *Market Microstructure and Liquidity* 1(1).
