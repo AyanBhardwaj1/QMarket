@@ -34,7 +34,11 @@ the same way.
 ## Meta
 
 ### `GET /api/health`
-`{"ok": true, "version": "0.1.0", "uptime_s": 12.3, "data_dir": "/home/u/.qmarket"}`
+`{"ok": true, "app": "qmarket-desk", "version": "0.1.0", "uptime_s": 12.3, "data_dir": "/home/u/.qmarket"}`
+
+`app` identifies the server. Before binding, a new launch probes the port. If a QMarket Desk on
+the same workspace answers, the new launch opens it (with `--open`) and exits. If another
+program holds the default port, the new launch binds a free one instead.
 
 ## Datasets
 

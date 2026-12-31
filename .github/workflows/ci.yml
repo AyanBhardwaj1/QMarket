@@ -40,3 +40,30 @@ jobs:
           done
       - name: Desk self-test (server, services and embedded interface over loopback)
         run: ./build/qmarket_desk --check
+      - name: Desk second launch joins the running instance
+        if: matrix.sanitize == 'OFF'
+        run: |
+          ws="$RUNNER_TEMP/desk-ws"
+          ./build/qmarket_desk --port 8740 --data-dir "$ws" > "$RUNNER_TEMP/desk.log" 2>&1 &
+          pid=$!
+          for i in $(seq 100); do curl -sf http://127.0.0.1:8740/api/health > /dev/null && break; sleep 0.1; done
+          ./build/qmarket_desk --port 8740 --data-dir "$ws" | tee "$RUNNER_TEMP/second.log"
+          grep -q "already running" "$RUNNER_TEMP/second.log"
+          if ./build/qmarket_desk --port 8740 --data-dir "$RUNNER_TEMP/other-ws"; then exit 1; fi
+          kill -TERM "$pid"
+          wait "$pid"
+      - name: Packages
+        if: matrix.compiler == 'gcc' && matrix.sanitize == 'OFF'
+        run: |
+          cd build
+          cpack -G TGZ
+          cpack -G DEB
+          dpkg-deb -c qmarket_*.deb | grep -E "usr/bin/qmarket_desk|qmarket-desk.desktop|qmarket-desk.svg"
+      - name: Upload packages
+        if: matrix.compiler == 'gcc' && matrix.sanitize == 'OFF'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qmarket-packages
+          path: |
+            build/qmarket-*.tar.gz
+            build/qmarket_*.deb

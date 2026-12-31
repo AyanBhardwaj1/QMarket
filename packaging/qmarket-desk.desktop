@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=QMarket Desk
+GenericName=Portfolio analytics
+Comment=Local portfolio risk, goal planning, options, pairs trading and a live trading arena
+Exec=qmarket_desk --open
+Icon=qmarket-desk
+Terminal=true
+Categories=Office;Finance;Education;
+Keywords=portfolio;risk;investing;options;trading;finance;
+StartupNotify=false

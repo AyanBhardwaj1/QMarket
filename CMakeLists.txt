@@ -88,5 +88,38 @@ if(QM_BUILD_BENCH)
   qm_add_executables(bench)
 endif()
 
-install(TARGETS qmarket EXPORT QMarketTargets ARCHIVE DESTINATION lib)
-install(DIRECTORY include/ DESTINATION include)
+include(GNUInstallDirs)
+install(TARGETS qmarket EXPORT QMarketTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# QMarket Desk as a desktop program: the executable (with the interface
+# embedded), a desktop entry that starts it in a terminal and opens the
+# browser, an icon, and the documentation.
+if(TARGET qmarket_desk)
+  install(TARGETS qmarket_desk RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(FILES packaging/qmarket-desk.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+  install(FILES packaging/qmarket-desk.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+endif()
+install(FILES README.md docs/DESK_API.md docs/DESK_PRD.md docs/MICROSTRUCTURE.md docs/PRICING.md
+              docs/STATARB_RISK.md
+        DESTINATION ${CMAKE_INSTALL_DOCDIR})
+
+# Packages: cpack -G TGZ or cpack -G DEB from the build directory.
+set(CPACK_PACKAGE_NAME "qmarket")
+set(CPACK_PACKAGE_VENDOR "QMarket")
+set(CPACK_PACKAGE_CONTACT "QMarket developers")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Quantitative research library and QMarket Desk, a local portfolio analytics application")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/AyanBhardwaj1/QMarket")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_GENERATOR "TGZ")
+set(CPACK_STRIP_FILES ON)
+set(CPACK_DEBIAN_PACKAGE_SECTION "misc")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+find_program(QM_DPKG_SHLIBDEPS dpkg-shlibdeps)
+if(QM_DPKG_SHLIBDEPS)
+  set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+else()
+  set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6, libstdc++6")
+endif()
+include(CPack)

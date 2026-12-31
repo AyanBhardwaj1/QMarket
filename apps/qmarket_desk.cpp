@@ -9,6 +9,11 @@
 //   qmarket_desk --port 0 --open      ephemeral port, open the browser
 //   qmarket_desk --check              self-test every service and exit
 //
+// Launching it again while it runs is safe: when the port already belongs to
+// a QMarket Desk on the same workspace, the second launch opens the browser on
+// it (with --open) and exits. When another program holds the default port,
+// the Desk moves to a free one.
+//
 // See docs/DESK_PRD.md for the product and docs/DESK_API.md for the API.
 
 #include <arpa/inet.h>
@@ -20,8 +25,12 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <memory>
+#include <optional>
+#include <system_error>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -56,6 +65,8 @@ struct Options {
   bool open_browser = false;
   bool verbose = false;
   bool check = false;
+  bool port_given = false;      // --port on the command line: never move to another port
+  bool data_dir_given = false;  // --data-dir on the command line
 };
 
 [[noreturn]] void usage(int code) {
@@ -63,11 +74,13 @@ struct Options {
                "QMarket Desk %s: a local quantitative workstation\n\n"
                "usage: qmarket_desk [options]\n"
                "  --host ADDR       interface to bind (default 127.0.0.1)\n"
-               "  --port N          port, 0 for any free port (default 8740)\n"
+               "  --port N          port, 0 for any free port (default 8740, or a free port\n"
+               "                    when 8740 is taken by another program)\n"
                "  --data-dir DIR    workspace folder (default $QMARKET_HOME or ~/.qmarket)\n"
                "  --web-root DIR    serve the interface from DIR instead of the embedded copy\n"
                "  --threads N       worker threads (default: number of cores, at least 2)\n"
-               "  --open            open the interface in the default browser\n"
+               "  --open            open the interface in the default browser; if the Desk is\n"
+               "                    already running, open that one and exit\n"
                "  --verbose         log every request\n"
                "  --check           start, exercise every service over HTTP, report and exit\n"
                "  --version, --help\n",
@@ -94,8 +107,8 @@ Options parse_args(int argc, char** argv) {
     const std::string a = argv[i];
     try {
       if (a == "--host") o.host = need(i);
-      else if (a == "--port") o.port = std::stoi(need(i));
-      else if (a == "--data-dir") o.data_dir = need(i);
+      else if (a == "--port") o.port = std::stoi(need(i)), o.port_given = true;
+      else if (a == "--data-dir") o.data_dir = need(i), o.data_dir_given = true;
       else if (a == "--web-root") o.web_root = need(i);
       else if (a == "--threads") o.threads = static_cast<unsigned>(std::stoul(need(i)));
       else if (a == "--open") o.open_browser = true;
@@ -118,13 +131,18 @@ Options parse_args(int argc, char** argv) {
     std::fprintf(stderr, "qmarket_desk: port out of range\n");
     usage(2);
   }
-  if (o.data_dir.empty()) o.data_dir = default_data_dir();
+  if (o.data_dir.empty()) {
+    // A workspace named by QMARKET_HOME is as deliberate as --data-dir.
+    if (const char* h = std::getenv("QMARKET_HOME"); h && *h) o.data_dir_given = true;
+    o.data_dir = default_data_dir();
+  }
   return o;
 }
 
 bool is_loopback(const std::string& host) {
   return host == "127.0.0.1" || host == "localhost" || host == "::1" || host.rfind("127.", 0) == 0;
 }
+
 
 // ---------------------------------------------------------------------------
 // --check: a blocking loopback client, used only by the self-test.
@@ -136,12 +154,13 @@ struct ClientResponse {
 };
 
 ClientResponse http_call(std::uint16_t port, const std::string& method, const std::string& path,
-                         const std::string& body = {}) {
+                         const std::string& body = {}, int timeout_s = 30) {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) throw std::runtime_error("socket() failed");
   timeval tv{};
-  tv.tv_sec = 30;
+  tv.tv_sec = timeout_s;
   ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -173,6 +192,54 @@ ClientResponse http_call(std::uint16_t port, const std::string& method, const st
   const std::size_t hdr_end = raw.find("\r\n\r\n");
   if (hdr_end != std::string::npos) r.body = raw.substr(hdr_end + 4);
   return r;
+}
+
+void open_in_browser(const std::string& url) {
+#if defined(__APPLE__)
+  const std::string cmd = "open '" + url + "' >/dev/null 2>&1 &";
+#else
+  const std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
+#endif
+  if (std::system(cmd.c_str()) != 0) std::printf("  open %s in your browser\n", url.c_str());
+}
+
+bool same_path(const fs::path& a, const fs::path& b) {
+  std::error_code ea, eb;
+  const fs::path ca = fs::weakly_canonical(a, ea), cb = fs::weakly_canonical(b, eb);
+  return !ea && !eb ? ca == cb : a == b;
+}
+
+// What is listening on a loopback port: nothing, a QMarket Desk (with its
+// workspace), or some other program.
+struct PortOwner {
+  enum Kind { Free, Desk, Other } kind = Free;
+  fs::path data_dir;
+};
+
+PortOwner probe_port(std::uint16_t port) {
+  PortOwner o;
+  ClientResponse r;
+  try {
+    r = http_call(port, "GET", "/api/health", {}, 2);
+  } catch (const std::exception&) {
+    return o;  // connection refused: the port is free
+  }
+  o.kind = PortOwner::Other;
+  if (r.status != 200) return o;
+  try {
+    const Json j = Json::parse(r.body);
+    if (j.is_object() && j.contains("app") && j["app"].is_string() && j["app"].as_string() == "qmarket-desk") {
+      o.kind = PortOwner::Desk;
+      if (j.contains("data_dir") && j["data_dir"].is_string()) o.data_dir = j["data_dir"].as_string();
+    }
+  } catch (const std::exception&) {
+  }
+  return o;
+}
+
+bool address_in_use(const std::system_error& e) {
+  return e.code().value() == EADDRINUSE &&
+         (e.code().category() == std::generic_category() || e.code().category() == std::system_category());
 }
 
 int run_check(std::uint16_t port, bool have_ui) {
@@ -252,6 +319,33 @@ int main(int argc, char** argv) {
     opt.data_dir = fs::temp_directory_path() / ("qmarket-check-" + std::to_string(::getpid()));
   }
 
+  // A second launch joins the Desk that already runs, instead of failing on
+  // the busy port. Only IPv4 loopback is probed; the bind below still catches
+  // everything else.
+  int moved_from = 0;
+  std::string moved_reason = "another program";
+  if (!opt.check && opt.port != 0 && is_loopback(opt.host) && opt.host != "::1") {
+    const PortOwner owner = probe_port(static_cast<std::uint16_t>(opt.port));
+    const bool same_workspace = !opt.data_dir_given || owner.data_dir.empty() || same_path(owner.data_dir, opt.data_dir);
+    if (owner.kind == PortOwner::Desk && same_workspace) {
+      const std::string url = "http://127.0.0.1:" + std::to_string(opt.port) + "/";
+      std::printf("QMarket Desk is already running\n  interface  %s\n  workspace  %s\n", url.c_str(),
+                  owner.data_dir.string().c_str());
+      if (opt.open_browser) open_in_browser(url);
+      return 0;
+    }
+    if (owner.kind != PortOwner::Free) {
+      const char* who = owner.kind == PortOwner::Desk ? "a QMarket Desk on another workspace" : "another program";
+      if (opt.port_given) {
+        std::fprintf(stderr, "qmarket_desk: port %d is in use by %s; choose another with --port\n", opt.port, who);
+        return 1;
+      }
+      moved_from = opt.port;
+      moved_reason = who;
+      opt.port = 0;
+    }
+  }
+
   try {
     fs::create_directories(opt.data_dir);
     qm::app::Workspace workspace(opt.data_dir);
@@ -262,6 +356,7 @@ int main(int argc, char** argv) {
     router.get("/api/health", [&](const HttpRequest&) {
       Json j = Json::object();
       j["ok"] = true;
+      j["app"] = "qmarket-desk";
       j["version"] = qm::app::kDeskVersion;
       j["uptime_s"] = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
       j["data_dir"] = opt.data_dir.string();
@@ -281,21 +376,33 @@ int main(int argc, char** argv) {
     cfg.assets = qm::net::embedded_web_assets();
     if (opt.verbose) cfg.log = [](std::string_view line) { std::cerr << line << '\n'; };
 
-    qm::net::HttpServer server(cfg, router);
-    server.start();
-    g_server = &server;
+    auto server = std::make_unique<qm::net::HttpServer>(cfg, router);
+    try {
+      server->start();
+    } catch (const std::system_error& e) {
+      // Lost a race for the default port, or it is taken on another address.
+      if (!address_in_use(e) || opt.port_given || opt.check || cfg.port == 0) throw;
+      moved_from = cfg.port;
+      cfg.port = 0;
+      server = std::make_unique<qm::net::HttpServer>(cfg, router);
+      server->start();
+    }
+    g_server = server.get();
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    // Closing the terminal stops the Desk cleanly, unless hangups were already
+    // ignored (nohup), in which case they stay ignored.
+    if (std::signal(SIGHUP, on_signal) == SIG_IGN) std::signal(SIGHUP, SIG_IGN);
     std::signal(SIGPIPE, SIG_IGN);
 
     const bool have_ui = !opt.web_root.empty() || !cfg.assets.empty();
     const std::string shown_host = opt.host.find(':') != std::string::npos ? "[" + opt.host + "]" : opt.host;
-    const std::string url = "http://" + shown_host + ":" + std::to_string(server.port()) + "/";
+    const std::string url = "http://" + shown_host + ":" + std::to_string(server->port()) + "/";
 
     if (opt.check) {
       std::printf("QMarket Desk %s self-test on %s\n", qm::app::kDeskVersion, url.c_str());
-      const int rc = run_check(server.port(), have_ui);
-      server.stop();
+      const int rc = run_check(server->port(), have_ui);
+      server->stop();
       arena.shutdown();
       g_server = nullptr;
       std::error_code ec;
@@ -306,22 +413,18 @@ int main(int argc, char** argv) {
     std::printf("QMarket Desk %s\n  interface  %s\n  workspace  %s\n", qm::app::kDeskVersion, url.c_str(),
                 opt.data_dir.string().c_str());
     if (!have_ui) std::printf("  note       the interface is not embedded in this build; use --web-root\n");
+    if (moved_from)
+      std::printf("  note       port %d is in use by %s, so the Desk is on port %u\n", moved_from,
+                  moved_reason.c_str(), static_cast<unsigned>(server->port()));
     if (!is_loopback(opt.host))
       std::printf("  warning    listening on %s: other machines on your network can reach this server\n",
                   opt.host.c_str());
     std::printf("  press Ctrl+C to stop\n");
     std::fflush(stdout);
 
-    if (opt.open_browser) {
-#if defined(__APPLE__)
-      const std::string cmd = "open '" + url + "' >/dev/null 2>&1 &";
-#else
-      const std::string cmd = "xdg-open '" + url + "' >/dev/null 2>&1 &";
-#endif
-      if (std::system(cmd.c_str()) != 0) std::printf("  open %s in your browser\n", url.c_str());
-    }
+    if (opt.open_browser) open_in_browser(url);
 
-    server.wait();
+    server->wait();
     g_server = nullptr;
     arena.shutdown();
     std::printf("stopped\n");
