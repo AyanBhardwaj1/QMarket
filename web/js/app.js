@@ -5,6 +5,7 @@ import { get, errorMessage } from './api.js';
 import { h, clear, replace, errorState, loadingState, toast, prefs, segmented, uid } from './ui.js';
 import { store } from './store.js';
 import * as F from './fmt.js';
+import { initPalette } from './palette.js';
 
 const ROUTES = {
   '': { title: 'Overview', load: () => import('./views/overview.js') },
@@ -189,6 +190,13 @@ async function route(focus) {
 function remount() { route(false); }
 
 window.addEventListener('hashchange', () => route(true));
+
+/* ---------------- Command palette (Ctrl+K) ---------------- */
+initPalette({
+  navigate: (hash) => { if (location.hash === hash || (hash === '#/' && !location.hash)) route(true); else location.hash = hash; },
+  setTheme,
+  effectiveTheme,
+});
 
 /* ---------------- Boot ---------------- */
 async function boot() {
